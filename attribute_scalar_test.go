@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// writeScalarAttrs writes a number, a string and a slice attribute on a group and on a dataset.
+// writeScalarAttrs writes number, string, fixed-length string and slice attributes on a group and on a dataset.
 func writeScalarAttrs(t *testing.T, filename string, opts ...interface{}) {
 	t.Helper()
 	fw, err := hdf5.CreateForWrite(filename, hdf5.CreateTruncate, opts...)
@@ -27,6 +27,7 @@ func writeScalarAttrs(t *testing.T, filename string, opts ...interface{}) {
 		require.NoError(t, w.WriteAttribute("n", int64(42)))
 		require.NoError(t, w.WriteAttribute("f", 2.5))
 		require.NoError(t, w.WriteAttribute("s", "abc"))
+		require.NoError(t, w.WriteAttribute("x", hdf5.FixedStringValue{Value: "abc", Type: hdf5.FixedString{Size: 8}}))
 		require.NoError(t, w.WriteAttribute("v", []int32{1, 2, 3}))
 	}
 	require.NoError(t, fw.Close())
@@ -56,7 +57,7 @@ func readAttrs(t *testing.T, filename, path string) map[string]interface{} {
 			got[a.Name] = v
 		}
 	})
-	require.Len(t, got, 4, path)
+	require.Len(t, got, 5, path)
 	return got
 }
 
@@ -87,7 +88,7 @@ func TestCInterop_ScalarAttributes(t *testing.T) {
 		writeScalarAttrs(t, scalar, hdf5.WithSuperblockVersion(sb), hdf5.WithScalarAttributes())
 
 		for name, want := range map[string]string{
-			"n": "DATASPACE  SCALAR", "f": "DATASPACE  SCALAR", "s": "DATASPACE  SCALAR",
+			"n": "DATASPACE  SCALAR", "f": "DATASPACE  SCALAR", "s": "DATASPACE  SCALAR", "x": "DATASPACE  SCALAR",
 			"v": "DATASPACE  SIMPLE { ( 3 ) / ( 3 ) }",
 		} {
 			for _, obj := range []string{"/g", "/g/d"} {
@@ -99,7 +100,8 @@ func TestCInterop_ScalarAttributes(t *testing.T) {
 		// Without the option, every value keeps the dataspace it had before.
 		for name, want := range map[string]string{
 			"n": "DATASPACE  SIMPLE { ( 1 ) / ( 1 ) }", "f": "DATASPACE  SIMPLE { ( 1 ) / ( 1 ) }",
-			"s": "DATASPACE  SIMPLE { ( 1 ) / ( 1 ) }", "v": "DATASPACE  SIMPLE { ( 3 ) / ( 3 ) }",
+			"s": "DATASPACE  SIMPLE { ( 1 ) / ( 1 ) }", "x": "DATASPACE  SIMPLE { ( 1 ) / ( 1 ) }",
+			"v": "DATASPACE  SIMPLE { ( 3 ) / ( 3 ) }",
 		} {
 			for _, obj := range []string{"/g", "/g/d"} {
 				out, err := exec.Command(h5dump, "-a", obj+"/"+name, plain).CombinedOutput()

@@ -35,11 +35,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to which attributes could not be added before: they now are, and stay compact however many there
   are, as in the C library, which keeps dense attribute storage for version 2 headers.
 - `WithScalarAttributes()`, a file option for `CreateForWrite` and `OpenForWrite`: an attribute whose
-  value is a Go number or string is written with a scalar dataspace, as `H5Acreate` does with
-  `H5Screate(H5S_SCALAR)` and as h5py writes `attrs["x"] = 1`. Readers that follow the dataspace, h5py
-  among them, then return the value rather than a one-element array. A slice value keeps its simple
-  dataspace. Without the option nothing changes: such an attribute keeps the one-element simple
-  dataspace that `H5LTset_attribute_int` writes.
+  value is a Go number or a string, variable- or fixed-length (`FixedStringValue`), is written with a
+  scalar dataspace, as `H5Acreate` does with `H5Screate(H5S_SCALAR)` and as h5py writes
+  `attrs["x"] = 1`. Readers that follow the dataspace, h5py among them, then return the value rather
+  than a one-element array. A slice value keeps its simple dataspace. Without the option nothing
+  changes: such an attribute keeps the one-element simple dataspace that `H5LTset_attribute_int`
+  writes.
 
 ### Changed
 
