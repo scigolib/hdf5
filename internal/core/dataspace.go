@@ -92,6 +92,7 @@ func ParseDataspaceMessage(data []byte) (*DataspaceMessage, error) {
 	// null dataspace has rank 0 (no dimensions); TotalElements gives 1 and 0.
 	switch {
 	case version >= 2:
+		// #nosec G602 -- only versions 1 and 2 pass the check above, so this branch is version 2, minHeader is 4, and len(data) >= 4 was enforced.
 		ds.Type = DataspaceType(data[3])
 		switch ds.Type {
 		case DataspaceSimple:
@@ -102,7 +103,7 @@ func ParseDataspaceMessage(data []byte) (*DataspaceMessage, error) {
 			}
 		default:
 			// C has no class above H5S_NULL (H5Spublic.h); no reader could use one.
-			return nil, fmt.Errorf("%w: unknown dataspace class %d", utils.ErrCorrupt, data[3])
+			return nil, fmt.Errorf("%w: unknown dataspace class %d", utils.ErrCorrupt, ds.Type)
 		}
 	case dimensionality > 0:
 		ds.Type = DataspaceSimple
