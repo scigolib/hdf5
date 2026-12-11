@@ -6,7 +6,7 @@ Fixes go into the latest release only. The library is pre-1.0, and older version
 
 | Version | Supported |
 | ------- | --------- |
-| 0.15.x (latest: v0.15.0) | yes |
+| 0.15.x (latest: v0.15.1) | yes |
 | earlier than 0.15 | no, upgrade to the latest release |
 
 Versions v0.9.0-beta through v0.13.9 are retracted in `go.mod`: they wrote files that no HDF5 tool
