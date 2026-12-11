@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [v0.15.1] - 2026-12-11
 
 ### Added
 
@@ -2374,4 +2374,4 @@ See [ROADMAP.md](ROADMAP.md) for detailed future plans:
 
 ---
 
-*Last Updated: 2026-11-07*
+*Last Updated: 2026-12-11*
