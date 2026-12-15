@@ -1,7 +1,7 @@
 # Roadmap
 
-> **Last updated**: 2026-11-14 · **Current release**: v0.15.0 (2026-11-07) · **Next**: the approved
-> batch listed under "What's next"
+> **Last updated**: 2026-12-11 · **Current release**: v0.15.1 (2026-12-11) · **Next**: the user-driven
+> list under "What's next"
 
 A pure Go implementation of the HDF5 file format — reading and writing, no cgo and no C library.
 The HDF5 C library is the reference for format behaviour; the user-facing description is in
@@ -77,6 +77,7 @@ Each is an explicit error, never silent corruption:
 | v0.14.2 | 2026-10-21 | Security: metadata-sized allocations bounded |
 | v0.14.3 | 2026-11-06 | Reader and writer aligned with the C library; sentinel errors, read limit |
 | v0.15.0 | 2026-11-07 | User blocks, recursive group delete, user-defined links in OpenForWrite |
+| v0.15.1 | 2026-12-11 | OpenReader, scalar attribute dataspaces, fixed-size string attributes, zero-extent datasets, root-group attributes; edge-chunk and validation fixes |
 
 ---
 
@@ -91,17 +92,15 @@ Each is an explicit error, never silent corruption:
 
 ## What's next
 
-**The approved batch** — the next release brings the changes reviewed in PRs #87–#93:
-
-- `OpenReader(io.ReaderAt, size)` for reading from memory, a network stream or an archive
-- The upstream sync to HDF5 2.2.0: the reference pin, format-spec notes and the checks that follow
-  from it
-- Stricter validation of variable-length datatypes
-- Fixes: truncated Symbol Table messages, `ReadSlice` on a scalar dataspace, unsigned attribute
-  types read back signed, and the chunked rewrite that freed old chunks
+**Shipped in v0.15.1** — the approved batch (PRs #87–#93): `OpenReader`, the HDF5 2.2.0 upstream
+sync, stricter variable-length validation and the fixes; alongside them scalar attribute dataspaces
+(`WithScalarAttributes`), fixed-size string attributes (`FixedStringValue`), zero-extent datasets and
+`FileWriter.Root`.
 
 **Then, by the needs of the users we know of:**
 
+- Appending rows to an extendible chunked dataset (`AppendRows`/`Flush`, PR #95)
+- The upstream sync to HDF5 2.3.0 (2.2.0 is the current pin)
 - The chunk B-tree sentinel key must carry the element size — C parity for readers that scan for
   the last chunk (libmysofa does)
 - Dimension scales (H5DS) as a public API — required for NetCDF-4 and the CF conventions

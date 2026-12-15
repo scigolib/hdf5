@@ -29,6 +29,11 @@ built with it needs no C toolchain and no HDF5 installation, on any platform Go 
   strings, arrays, enums, compounds, references, opaque.
 - **Groups, attributes and links**: both group formats, compact and dense attribute storage, hard,
   soft and external links.
+- **Reading without a file on disk**: `OpenReader(io.ReaderAt, size)` reads bytes in memory, an
+  archive member, a range of a larger file or a remote object.
+- **C-library-compatible attribute types**: `FixedStringValue` writes a fixed-length string attribute
+  with its own size and padding, and `WithScalarAttributes()` writes a single value with a scalar
+  dataspace, as `H5Acreate` does.
 - **Modifying existing files**: add, change and delete datasets, groups and attributes in place.
 - **Checked against the C library**: the official HDF5 test files are read in CI, and files this
   library writes are read back by `h5dump`.
@@ -219,9 +224,11 @@ Measure your own workload with the benchmarks in `btree_rebalancing_bench_test.g
 
 ## Current Status
 
-v0.15.0. Library packages have 82–95% test coverage.
+v0.15.1. Library packages have 82–95% test coverage.
 
 ### Reading
+- **Files not on disk**: `OpenReader(io.ReaderAt, size)` for bytes in memory, an archive member, a
+  range of a larger file or a remote object (v0.15.1)
 - **File structure**:
   - Superblocks v0, v2 and v3 with checksum validation (CRC32)
   - Object headers v1 (HDF5 before 1.8) and v2 (HDF5 1.8 and later), with continuation chunks
@@ -264,6 +271,8 @@ v0.15.0. Library packages have 82–95% test coverage.
 - Variable-length strings and ragged arrays
 - Filters: GZIP, Shuffle, Fletcher32, LZF (BZIP2 is decompression-only)
 - Write, modify and delete attributes (compact and dense storage)
+- `WithScalarAttributes()` writes a single number or string attribute with a scalar dataspace, as
+  `H5Acreate` does; a slice keeps its simple dataspace (v0.15.1)
 - Choose a string attribute's stored type: `FixedStringValue{Value, Type}` writes a fixed-length
   string with its own size, padding and character set, as the C library's writers do
 - Delete objects as `H5Ldelete` does: a group goes with everything only it links to, and an object

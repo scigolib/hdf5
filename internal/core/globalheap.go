@@ -218,12 +218,12 @@ func ParseGlobalHeapReference(data []byte, offsetSize int) (*GlobalHeapReference
 
 	var heapAddr uint64
 	if offsetSize == 8 {
-		heapAddr = binary.LittleEndian.Uint64(data[0:8])
+		heapAddr = binary.LittleEndian.Uint64(data[0:8]) // #nosec G602 -- offsetSize is 8 here, so len(data) >= offsetSize+4 = 12 was enforced above.
 	} else {
-		heapAddr = uint64(binary.LittleEndian.Uint32(data[0:4]))
+		heapAddr = uint64(binary.LittleEndian.Uint32(data[0:4])) // #nosec G602 -- offsetSize is 4 here, so len(data) >= offsetSize+4 = 8 was enforced above.
 	}
 
-	objIndex := binary.LittleEndian.Uint32(data[offsetSize : offsetSize+4])
+	objIndex := binary.LittleEndian.Uint32(data[offsetSize : offsetSize+4]) // #nosec G602 -- offsetSize is 4 or 8 (checked above), so len(data) >= offsetSize+4 was enforced above.
 
 	return &GlobalHeapReference{
 		HeapAddress: heapAddr,

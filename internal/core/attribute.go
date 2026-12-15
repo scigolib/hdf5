@@ -711,17 +711,15 @@ func ParseAttributeInfoMessage(data []byte, sb *Superblock) (*AttributeInfoMessa
 	}
 
 	msg := &AttributeInfoMessage{}
-	offset := 0
 
 	// Version and flags, checked as H5O__ainfo_decode does (H5Oainfo.c:112-124).
-	msg.Version = data[offset]
-	offset++
+	msg.Version = data[0]
 	if msg.Version != attrInfoVersion {
 		return nil, fmt.Errorf("attribute info message version %d, want %d", msg.Version, attrInfoVersion)
 	}
 
-	msg.Flags = data[offset]
-	offset++
+	msg.Flags = data[1]
+	offset := 2
 	if msg.Flags&^attrInfoAllFlags != 0 {
 		return nil, fmt.Errorf("attribute info message flags 0x%02x, unknown bits", msg.Flags)
 	}
@@ -737,7 +735,7 @@ func ParseAttributeInfoMessage(data []byte, sb *Superblock) (*AttributeInfoMessa
 		if offset+2 > len(data) {
 			return nil, fmt.Errorf("attribute info message too short for max creation index")
 		}
-		msg.MaxCreationIndex = uint64(sb.Endianness.Uint16(data[offset : offset+2]))
+		msg.MaxCreationIndex = uint64(sb.Endianness.Uint16(data[offset : offset+2])) // #nosec G602 -- offset+2 <= len(data) was enforced above.
 		offset += 2
 	}
 

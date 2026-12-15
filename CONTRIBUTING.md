@@ -128,10 +128,10 @@ test: cover a truncated fractal heap block
 Make each commit one finished change: a fix and its test go together. Do not commit credentials,
 generated files or personal paths.
 
-A user-visible change adds its entry under `[Unreleased]` in `CHANGELOG.md` in the same PR. When
-several PRs are open at once each carries its own entry, and after the first merge the rest conflict
-in that section — resolve it by keeping both entries. The maintainer who merges owns the final shape
-of `[Unreleased]`, so a PR never stacks on another just to avoid the conflict.
+Do not edit `CHANGELOG.md` in your pull request: for a change users can notice, its `[Unreleased]`
+entry is written by the maintainers — at merge or in the release preparation — crediting the author
+(`(#123, by @you)`); a single writer keeps the file in one voice, and two open pull requests never
+collide in it. The pull request description carries the summary the entry is written from.
 
 ## Tests
 
@@ -204,9 +204,11 @@ Update the docs in the same pull request as the code:
 
 - **README.md** holds the overview and the status. Do not state a number (test counts, coverage,
   speed) without the command that produces it.
-- **CHANGELOG.md** follows [Keep a Changelog](https://keepachangelog.com/): add your entry under
-  `[Unreleased]` in **Added**, **Changed**, **Fixed** or **Security**. A change in behaviour that
-  existing code can notice needs an **Upgrading:** note that says what to check.
+- **CHANGELOG.md** follows [Keep a Changelog](https://keepachangelog.com/) and is written by
+  maintainers — at merge or in the release preparation — in **Added**, **Changed**, **Fixed** or
+  **Security**, crediting the author. A change in behaviour that existing code can notice needs an
+  **Upgrading:** note in the pull request description, saying what to check; the maintainer carries it
+  into the entry.
 - **docs/guides/** are the user guides (quick start, reading data, datatypes, troubleshooting, FAQ,
   performance); **docs/architecture/** describes how the library is built. If you change what a
   guide says, change the guide. Every code example in the docs must compile.

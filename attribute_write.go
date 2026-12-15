@@ -763,6 +763,9 @@ func inferAndEncodeAttributeValue(fw *FileWriter, value interface{}) (*core.Data
 			return nil, nil, nil, err
 		}
 		dataspace := &core.DataspaceMessage{Dimensions: []uint64{1}}
+		if scalarAttributes(fw) {
+			dataspace = &core.DataspaceMessage{Type: core.DataspaceScalar}
+		}
 		setAttributeDataspaceAsC(fw, dataspace)
 		return datatype, dataspace, data, nil
 	}
@@ -785,6 +788,9 @@ func inferAndEncodeAttributeValue(fw *FileWriter, value interface{}) (*core.Data
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if scalarAttributes(fw) && reflect.ValueOf(value).Kind() != reflect.Slice {
+		dataspace = &core.DataspaceMessage{Type: core.DataspaceScalar}
+	}
 
 	data, err := encodeAttributeValue(value)
 	if err != nil {
@@ -793,6 +799,11 @@ func inferAndEncodeAttributeValue(fw *FileWriter, value interface{}) (*core.Data
 
 	setAttributeDataspaceAsC(fw, dataspace)
 	return datatype, dataspace, data, nil
+}
+
+// scalarAttributes reports whether the file writes a single attribute value with a scalar dataspace.
+func scalarAttributes(fw *FileWriter) bool {
+	return fw.config != nil && fw.config.ScalarAttributes
 }
 
 // setAttributeDataspaceAsC gives the dataspace of a new attribute the version

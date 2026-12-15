@@ -4,7 +4,7 @@
 > `github.com/scigolib/hdf5`.
 
 This file is for AI coding agents and tools that write Go code against this library. Every
-identifier below was checked with `go doc` at v0.15.0, and the code blocks compile against it.
+identifier below was checked with `go doc` at v0.15.1, and the code blocks compile against it.
 
 ## What it is and when to use it
 
@@ -32,6 +32,8 @@ go get github.com/scigolib/hdf5
 - **Reading**: `hdf5.Open(path)` returns a `*hdf5.File`. There is no lookup by path: `file.Walk` calls
   your function for every group and dataset, with the object's absolute path, and the object is a
   `*hdf5.Group` or a `*hdf5.Dataset`. `file.Root()` and `Group.Children()` walk the tree by hand.
+  Bytes you already have — in memory, in an archive, a range of a larger file, a remote object — open
+  with `hdf5.OpenReader(r io.ReaderAt, size int64)`; you keep ownership of the reader.
 - **Writing**: `hdf5.CreateForWrite(path, hdf5.CreateTruncate)` creates a file and
   `hdf5.OpenForWrite(path, hdf5.OpenReadWrite)` modifies an existing one. Both return a
   `*hdf5.FileWriter`. Objects are named by absolute path (`"/run1/temperature"`).
@@ -276,7 +278,8 @@ func writeFile(path string) (err error) {
 `[]uint64`, `[]float32`, `[]float64`, `[]string`, or `[]map[string]any` for compounds. The data length
 must equal the product of the dimensions. Filters (`WithGZIPCompression`, `WithShuffle`,
 `WithFletcher32`) and `WithMaxDims` need `WithChunkDims`. `WriteAttribute` takes a scalar, a slice or a
-string, and replaces an attribute that already has that name.
+string, and replaces an attribute that already has that name. With `hdf5.WithScalarAttributes()` a
+single value is written with a scalar dataspace, as `H5Acreate` writes it.
 
 A compound dataset:
 

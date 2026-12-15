@@ -68,9 +68,10 @@ The library parses and writes binary files that may come from anywhere. That set
   rubber stamp.
 - Commits follow [Conventional Commits](https://www.conventionalcommits.org/); `main`'s history is one
   commit per finished change, not a work log.
-- `CHANGELOG.md` follows [Keep a Changelog](https://keepachangelog.com/) and is updated in the same
-  pull request as the change. Behaviour a user can notice gets an **Upgrading** note that says what to
-  check.
+- `CHANGELOG.md` follows [Keep a Changelog](https://keepachangelog.com/) and is written by
+  maintainers — at merge or in the release preparation — crediting the author; a contributor does not
+  edit it. Behaviour a user can notice needs an **Upgrading** note in the pull request description
+  that says what to check.
 - Releases are tagged from `main` after CI on the exact commit is green. Tags are permanent in the Go
   module proxy and cannot be moved.
 - Before v1.0 the API can still change, with a CHANGELOG entry and, where possible, a deprecation one
