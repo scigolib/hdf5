@@ -268,6 +268,19 @@ func buildDatasetDescriptor(
 		dataBytes:      dataBytes,
 	}
 
+	// A version 3 or later contiguous layout stores its data size, and C
+	// requires it to be nelmts × dt_size when it copies a layout
+	// (H5Olayout.c:1061-1066); versions 1 and 2 store none and C computes the
+	// size from the dataspace. C's read path does not repeat the check, which
+	// would let a crafted file read as millions of fill-value elements sized
+	// from the dataspace alone while the layout stores a few bytes. Applying
+	// the rule here covers contiguous storage with and without an external
+	// file list, before any layout callback or allocation runs.
+	if layout.Class == LayoutContiguous && layout.Version >= 3 && layout.DataSize != dataBytes {
+		return nil, fmt.Errorf("%w: contiguous layout stores %d bytes, but %d elements of %d bytes are %d bytes (H5Olayout.c:1065)",
+			utils.ErrCorrupt, layout.DataSize, nelmts, elemSize, dataBytes)
+	}
+
 	switch {
 	case efl != nil:
 		// C runs the EFL init callback instead of the layout's own
@@ -325,23 +338,9 @@ func dataspaceElements(ds *DataspaceMessage) (uint64, error) {
 // validateContiguous mirrors H5D__contig_check (H5Dcontig.c:369-416): the
 // storage must lie inside the file. The region is checked only when the
 // address is defined; an unallocated dataset has no storage yet (C reads the
-// fill value, H5Dcontig.c:399).
-//
-// Deviation, stricter: for layout messages from version 3 on, where the
-// contiguous storage size is stored, the size must equal nelmts × dt_size.
-// C checks that when it copies a layout (H5Olayout.c:1061-1066) but not in
-// its read path, which would let a crafted file read as millions of fill
-// values sized from the dataspace alone; the same rule is applied here when
-// the dataset is opened. dataBytes was overflow-checked when the descriptor
-// was built (buildDatasetDescriptor).
+// fill value, H5Dcontig.c:399). The stored-size consistency of version 3+
+// layouts is checked in buildDatasetDescriptor before the layout callbacks.
 func (d *DatasetDescriptor) validateContiguous(r io.ReaderAt, sb *Superblock) error {
-	// Layout messages from version 3 on store the contiguous storage size;
-	// versions 1 and 2 store none and C computes it from the dataspace.
-	if d.layout.Version >= 3 && d.layout.DataSize != d.dataBytes {
-		return fmt.Errorf("%w: contiguous layout stores %d bytes, but %d elements of %d bytes are %d bytes (H5Olayout.c:1065)",
-			utils.ErrCorrupt, d.layout.DataSize, d.nelmts, d.elemSize, d.dataBytes)
-	}
-
 	if d.layout.DataAddress == undefinedAddress {
 		return nil
 	}
