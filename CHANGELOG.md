@@ -9,20 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [v0.16.0] - 2026-12-16
 
-This release adds appending rows to an extendible chunked dataset without rewriting it.
+This release adds appending rows to a chunked dataset created with first dimension 0 and maximum
+`Unlimited`, without rewriting it.
 
 ### Added
 
 - Appending to a chunked dataset without rewriting it: `DatasetWriter.AppendRows(data)` adds whole rows
   to the end of the first dimension, `AppendRawRows(buf)` does the same for bytes already encoded, and
-  `Flush()` makes what has been appended readable in the file. Each chunk is written once, when the rows
-  that fill it arrive, so an append costs the same however large the dataset is, and the file stays the
-  size of its data. `Flush` writes the incomplete last chunk padded with zeros, the dataspace, the chunk
-  index (freeing the one it replaces) and the end-of-file address, as `H5Fflush` does: what was appended
-  survives the writing process stopping, not the machine losing power. `FileWriter.Close` and
-  `DatasetWriter.Close` flush. Once rows have been appended, the dataset's `Write`, `WriteRaw` and
-  `Resize` return an error. Integer and floating-point datasets are supported; a file reopened with
-  `OpenForWrite` cannot be appended to. (#95, by @pdhammond42)
+  `Flush()` makes what has been appended readable in the file. The dataset must be chunked, created
+  with first dimension 0 and maximum `Unlimited`; a file reopened with `OpenForWrite` cannot be appended
+  to. Each complete chunk is written once, when the rows that fill it arrive, so an append costs the
+  same however large the dataset is, and the file stays the size of its data. `Flush` writes the
+  incomplete last chunk padded with zeros, the dataspace, the chunk index (freeing the one it
+  replaces) and the end-of-file address, as `H5Fflush` does: what was appended survives the writing
+  process stopping, not the machine losing power. A partial chunk persisted by `Flush` is replaced if
+  a later append completes it. `FileWriter.Close` and `DatasetWriter.Close` flush. Once rows have been
+  appended, the dataset's `Write`, `WriteRaw` and `Resize` return an error. Integer and floating-point
+  datasets are supported. (#95, by @pdhammond42)
 
 ### Changed
 

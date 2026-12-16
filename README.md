@@ -25,9 +25,10 @@ built with it needs no C toolchain and no HDF5 installation, on any platform Go 
 - **HDF5 2.0.0 file format**: superblock versions 0, 2 and 3 with checksum validation, read and write.
 - **Datasets**: compact, contiguous and chunked layouts; GZIP, Shuffle, Fletcher32 and LZF filters;
   partial reads by hyperslab and chunk-by-chunk iteration for data larger than memory.
-- **Appending to chunked datasets**: `DatasetWriter.AppendRows` adds rows to an extendible chunked
-  dataset without rewriting what is already written; each chunk is written once, and `Flush` (also
-  called by `Close`) makes the rows readable.
+- **Appending to chunked datasets**: `DatasetWriter.AppendRows` adds rows to a chunked dataset created
+  with first dimension 0 and maximum `Unlimited` (a file reopened with `OpenForWrite` cannot be
+  appended to), without rewriting it; each complete chunk is written once, and `Flush` (also called by
+  `Close`) makes the rows readable.
 - **Datatypes**: integers, floating point (including FP8 and bfloat16), fixed and variable-length
   strings, arrays, enums, compounds, references, opaque.
 - **Groups, attributes and links**: both group formats, compact and dense attribute storage, hard,
@@ -271,9 +272,12 @@ v0.16.0. Library packages have 80–95% test coverage.
 - Create datasets in contiguous and chunked layouts (compact-layout datasets are read, not
   written) and write every datatype above
 - Resize datasets with unlimited dimensions
-- Append rows to an extendible chunked dataset without rewriting it: `AppendRows` and `AppendRawRows`
-  write each chunk once, and `Flush` (also called by `Close`) makes the appended rows readable
-  (v0.16.0)
+- Extendible datasets that start empty: a dimension of 0 is accepted when the dataset can grow in it
+  (`WithChunkDims` and `WithMaxDims`, typically `hdf5.Unlimited`) (v0.15.1)
+- Append rows to a chunked dataset created with first dimension 0 and maximum `Unlimited` (a file
+  reopened with `OpenForWrite` cannot be appended to): `AppendRows` and `AppendRawRows` write each
+  complete chunk once, and `Flush` (also called by `Close`) makes the appended rows readable (v0.16.0)
+- Write and delete attributes on the root group through `FileWriter.Root()` (v0.15.1)
 - Variable-length strings and ragged arrays
 - Filters: GZIP, Shuffle, Fletcher32, LZF (BZIP2 is decompression-only)
 - Write, modify and delete attributes (compact and dense storage)

@@ -34,8 +34,8 @@ Verified against the code on 2026-12-16.
   existing files in place
 - Datasets in contiguous and chunked layouts (compact-layout datasets are read, not written), with
   resizing and unlimited dimensions
-- Appending rows to an extendible chunked dataset without rewriting it (`AppendRows`, `AppendRawRows`,
-  `Flush`), each chunk written once
+- Appending rows to a chunked dataset created with first dimension 0 and maximum `Unlimited`
+  (`AppendRows`, `AppendRawRows`, `Flush`), each complete chunk written once
 - The datatypes above on write, including variable-length strings and ragged arrays
 - Groups: symbol-table groups and dense groups (`CreateDenseGroup`); hard, soft and external links;
   user-defined links are kept unchanged
@@ -80,7 +80,7 @@ Each is an explicit error, never silent corruption:
 | v0.14.3 | 2026-11-06 | Reader and writer aligned with the C library; sentinel errors, read limit |
 | v0.15.0 | 2026-11-07 | User blocks, recursive group delete, user-defined links in OpenForWrite |
 | v0.15.1 | 2026-12-11 | OpenReader, scalar attribute dataspaces, fixed-size string attributes, zero-extent datasets, root-group attributes; edge-chunk and validation fixes |
-| v0.16.0 | 2026-12-16 | Append rows to an extendible chunked dataset without rewriting it (`AppendRows`, `AppendRawRows`, `Flush`) |
+| v0.16.0 | 2026-12-16 | Append rows to a chunked dataset that starts empty (first dimension 0, maximum `Unlimited`) without rewriting it (`AppendRows`, `AppendRawRows`, `Flush`) |
 
 ---
 
@@ -95,8 +95,8 @@ Each is an explicit error, never silent corruption:
 
 ## What's next
 
-**Shipped in v0.16.0** — appending rows to an extendible chunked dataset without rewriting it
-(`AppendRows`, `AppendRawRows`, `Flush`, #95).
+**Shipped in v0.16.0** — appending rows to a chunked dataset created with first dimension 0 and maximum
+`Unlimited`, without rewriting it (`AppendRows`, `AppendRawRows`, `Flush`, #95).
 
 **Shipped in v0.15.1** — the approved batch (PRs #87–#93): `OpenReader`, the HDF5 2.2.0 upstream
 sync, stricter variable-length validation and the fixes; alongside them scalar attribute dataspaces
