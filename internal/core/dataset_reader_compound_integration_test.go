@@ -110,7 +110,7 @@ func TestReadDatasetCompound_ErrorCases(t *testing.T) {
 					},
 					{
 						Type: MsgDataLayout,
-						Data: buildContiguousLayoutMessage(0x1000, 80),
+						Data: buildContiguousLayoutMessage(0x1000, 0),
 					},
 				},
 			},

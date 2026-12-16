@@ -268,30 +268,49 @@ func buildDatasetDescriptor(
 		dataBytes:      dataBytes,
 	}
 
-	switch {
-	case efl != nil:
-		// C runs the EFL init callback instead of the layout's own
-		// (H5Dlayout.c:469, H5D__efl_init).
-		err = d.validateExternal()
-	case layout.Class == LayoutContiguous:
-		err = d.validateContiguous(r, sb)
-	case layout.Class == LayoutCompact:
-		err = d.validateCompact()
-	case layout.Class == LayoutChunked:
-		if err = d.validateChunked(); err != nil {
-			err = fmt.Errorf("chunked layout (index at 0x%X): %w", layout.DataAddress, err)
-		}
-	case layout.Class == LayoutVirtual:
-		err = fmt.Errorf("virtual dataset layout: %w", utils.ErrNotSupported)
-	default:
-		err = fmt.Errorf("%w: unknown layout class %d", utils.ErrCorrupt, layout.Class)
+	// A version 3 or later contiguous layout stores its data size, and C
+	// requires it to be nelmts × dt_size when it copies a layout
+	// (H5Olayout.c:1061-1066); versions 1 and 2 store none and C computes the
+	// size from the dataspace. C's read path does not repeat the check, which
+	// would let a crafted file read as millions of fill-value elements sized
+	// from the dataspace alone while the layout stores a few bytes. Applying
+	// the rule here covers contiguous storage with and without an external
+	// file list, before any layout callback or allocation runs.
+	if layout.Class == LayoutContiguous && layout.Version >= 3 && layout.DataSize != dataBytes {
+		return nil, fmt.Errorf("%w: contiguous layout stores %d bytes, but %d elements of %d bytes are %d bytes (H5Olayout.c:1065)",
+			utils.ErrCorrupt, layout.DataSize, nelmts, elemSize, dataBytes)
 	}
 
-	if err != nil {
+	if err := d.validateLayout(r, sb); err != nil {
 		return nil, err
 	}
 
 	return d, nil
+}
+
+// validateLayout runs the storage validation of the layout class, as
+// H5D__layout_oh_read (H5Dlayout.c:417) runs the class's init callback
+// (H5Dlayout.c:475). An External File List replaces the layout's own callback
+// (H5Dlayout.c:469, H5D__efl_init).
+func (d *DatasetDescriptor) validateLayout(r io.ReaderAt, sb *Superblock) error {
+	switch {
+	case d.efl != nil:
+		return d.validateExternal()
+	case d.layout.Class == LayoutContiguous:
+		return d.validateContiguous(r, sb)
+	case d.layout.Class == LayoutCompact:
+		return d.validateCompact()
+	case d.layout.Class == LayoutChunked:
+		if err := d.validateChunked(); err != nil {
+			return fmt.Errorf("chunked layout (index at 0x%X): %w", d.layout.DataAddress, err)
+		}
+
+		return nil
+	case d.layout.Class == LayoutVirtual:
+		return fmt.Errorf("virtual dataset layout: %w", utils.ErrNotSupported)
+	default:
+		return fmt.Errorf("%w: unknown layout class %d", utils.ErrCorrupt, d.layout.Class)
+	}
 }
 
 // dataspaceElements returns the number of elements a dataspace describes, the
@@ -325,7 +344,8 @@ func dataspaceElements(ds *DataspaceMessage) (uint64, error) {
 // validateContiguous mirrors H5D__contig_check (H5Dcontig.c:369-416): the
 // storage must lie inside the file. The region is checked only when the
 // address is defined; an unallocated dataset has no storage yet (C reads the
-// fill value, H5Dcontig.c:399).
+// fill value, H5Dcontig.c:399). The stored-size consistency of version 3+
+// layouts is checked in buildDatasetDescriptor before the layout callbacks.
 func (d *DatasetDescriptor) validateContiguous(r io.ReaderAt, sb *Superblock) error {
 	if d.layout.DataAddress == undefinedAddress {
 		return nil

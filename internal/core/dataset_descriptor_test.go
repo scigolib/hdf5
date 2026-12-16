@@ -78,7 +78,7 @@ func TestDatasetDescriptor_Contiguous(t *testing.T) {
 	r := bytes.NewReader(make([]byte, 128))
 
 	t.Run("inside the file", func(t *testing.T) {
-		layout := &DataLayoutMessage{Version: 3, Class: LayoutContiguous, DataAddress: 32}
+		layout := &DataLayoutMessage{Version: 3, Class: LayoutContiguous, DataAddress: 32, DataSize: 96}
 		desc, err := newDatasetDescriptor(r, descTestSB(), float64Type(), simpleSpace(12), layout)
 		require.NoError(t, err)
 		require.Equal(t, uint64(96), desc.StorageSize())
@@ -89,7 +89,7 @@ func TestDatasetDescriptor_Contiguous(t *testing.T) {
 
 	t.Run("past the end of the file", func(t *testing.T) {
 		// H5Dcontig.c:408-411.
-		layout := &DataLayoutMessage{Version: 3, Class: LayoutContiguous, DataAddress: 40}
+		layout := &DataLayoutMessage{Version: 3, Class: LayoutContiguous, DataAddress: 40, DataSize: 96}
 		_, err := newDatasetDescriptor(r, descTestSB(), float64Type(), simpleSpace(12), layout)
 		require.ErrorIs(t, err, utils.ErrCorrupt)
 		require.Contains(t, err.Error(), "read beyond end of file")
@@ -100,7 +100,7 @@ func TestDatasetDescriptor_Contiguous(t *testing.T) {
 		// so the descriptor is valid. It reads as the fill value (H5Dio.c:239-279),
 		// which nothing in the file bounds: the read limit refuses 8 TiB before
 		// allocating. (It used to be refused as "not allocated".)
-		layout := &DataLayoutMessage{Version: 3, Class: LayoutContiguous, DataAddress: undefinedAddress}
+		layout := &DataLayoutMessage{Version: 3, Class: LayoutContiguous, DataAddress: undefinedAddress, DataSize: 1 << 43}
 		desc, err := newDatasetDescriptor(r, descTestSB(), float64Type(), simpleSpace(1<<40), layout)
 		require.NoError(t, err)
 		require.False(t, desc.ContiguousAllocated())
@@ -113,6 +113,69 @@ func TestDatasetDescriptor_Contiguous(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 128, size)
 	})
+}
+
+// TestDatasetDescriptor_ContiguousSizeMustMatch checks the stored contiguous
+// storage size against nelmts × dt_size, the sanity check C applies when it
+// copies a layout for version 3 or later (H5Olayout.c:1061-1066). FuzzOpenFile
+// found an unallocated dataset whose layout stores 12 bytes while its dataspace
+// claims millions of elements; it read as millions of fill values. Versions 1
+// and 2 store no size and are computed from the dataspace by C.
+func TestDatasetDescriptor_ContiguousSizeMustMatch(t *testing.T) {
+	r := bytes.NewReader(make([]byte, 128))
+
+	for _, tc := range []struct {
+		name string
+		ver  uint8
+		addr uint64
+		size uint64
+		nel  uint64
+		want error
+	}{
+		{"v3 exact", 3, 32, 96, 12, nil},
+		{"v3 short", 3, 32, 88, 12, utils.ErrCorrupt},
+		{"v3 long", 3, 32, 104, 12, utils.ErrCorrupt},
+		{"v3 unallocated short", 3, undefinedAddress, 12, 12, utils.ErrCorrupt},
+		{"v3 unallocated exact", 3, undefinedAddress, 96, 12, nil},
+		{"v4 exact", 4, 32, 96, 12, nil},
+		{"v4 short", 4, 32, 12, 12, utils.ErrCorrupt},
+		{"v5 exact", 5, 32, 96, 12, nil},
+		{"v5 short", 5, 32, 12, 12, utils.ErrCorrupt},
+		// Versions 1 and 2 have no stored size (DataSize stays 0) and C
+		// recomputes it from the dataspace.
+		{"v1 unallocated computed", 1, undefinedAddress, 0, 12, nil},
+		{"v2 unallocated computed", 2, undefinedAddress, 0, 12, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			layout := &DataLayoutMessage{Version: tc.ver, Class: LayoutContiguous, DataAddress: tc.addr, DataSize: tc.size}
+			_, err := newDatasetDescriptor(r, descTestSB(), float64Type(), simpleSpace(tc.nel), layout)
+			if tc.want == nil {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, tc.want)
+			require.Contains(t, err.Error(), "contiguous layout stores")
+		})
+	}
+}
+
+// TestDatasetDescriptor_ContiguousSizeCheckedWithEFL checks that the stored
+// size rule also runs for an external file list layout, which takes the EFL
+// init callback instead of validateContiguous (H5Dlayout.c:455-469): the EFL
+// path must not skip the consistency check.
+func TestDatasetDescriptor_ContiguousSizeCheckedWithEFL(t *testing.T) {
+	r := bytes.NewReader(make([]byte, 128))
+	efl := &ExternalFileList{Slots: []ExternalFileSlot{{Name: "a.bin", Size: 1 << 20}}}
+	layout := &DataLayoutMessage{Version: 3, Class: LayoutContiguous, DataAddress: undefinedAddress, DataSize: 88}
+
+	_, err := buildDatasetDescriptor(r, descTestSB(), float64Type(), simpleSpace(12), layout, nil, efl)
+	require.ErrorIs(t, err, utils.ErrCorrupt)
+	require.Contains(t, err.Error(), "contiguous layout stores")
+
+	layout.DataSize = 96
+	desc, err := buildDatasetDescriptor(r, descTestSB(), float64Type(), simpleSpace(12), layout, nil, efl)
+	require.NoError(t, err)
+	require.NotNil(t, desc.ExternalFiles())
 }
 
 func TestDatasetDescriptor_CompactSizeMustMatch(t *testing.T) {
@@ -247,7 +310,7 @@ func TestNewDatasetDescriptor_Messages(t *testing.T) {
 	sb := descTestSB()
 	r := bytes.NewReader(make([]byte, 256))
 	dtype := buildFloat64DatatypeMessage()
-	layout := buildContiguousLayoutMessage(0, 0)
+	layout := buildContiguousLayoutMessage(0, 32)
 
 	t.Run("missing messages wrap ErrCorrupt", func(t *testing.T) {
 		header := &ObjectHeader{Messages: []*HeaderMessage{{Type: MsgDatatype, Data: dtype}}}
