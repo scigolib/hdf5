@@ -227,7 +227,7 @@ Measure your own workload with the benchmarks in `btree_rebalancing_bench_test.g
 
 ## Current Status
 
-v0.16.0. Library packages have 82–95% test coverage.
+v0.16.0. Library packages have 80–95% test coverage.
 
 ### Reading
 - **Files not on disk**: `OpenReader(io.ReaderAt, size)` for bytes in memory, an archive member, a

@@ -61,7 +61,7 @@ Each is an explicit error, never silent corruption:
 - Official HDF5 test suite: 379 of 383 valid files
 - Files the writer produces are read back by the C library's `h5dump` in CI (c-interop job); the 386
   cross-build, two fuzz targets and `govulncheck` run on every push
-- 82–95% test coverage per library package; `golangci-lint` clean
+- 80–95% test coverage per library package; `golangci-lint` clean
 
 ---
 

@@ -42,7 +42,7 @@ The library parses and writes binary files that may come from anywhere. That set
 - Every change ships with tests. A bug fix starts with a test that fails for the reason the bug
   describes, and the pull request says how it was seen to fail.
 - Tests are never weakened to go green. A test that cannot fail proves nothing.
-- Every library package stays above **70% coverage**; it currently sits at 82–95% (README). Coverage is
+- Every library package stays above **70% coverage**; it currently sits at 80–95% (README). Coverage is
   a signal, not a target: a missing edge case is not made up for by a percentage.
 - The parsers have fuzz targets (`FuzzOpenFile`, `FuzzParseAttributeMessage`); a crasher becomes a
   regression input under `testdata/fuzz` together with the fix.

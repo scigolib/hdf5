@@ -69,7 +69,7 @@ Write support:
 - User blocks, and deletion of objects as `H5Ldelete` does (v0.15.0)
 
 Quality:
-- Test coverage: 82-95% per library package
+- Test coverage: 80-95% per library package
 - Lint: 0 issues with the linters in `.golangci.yml`
 - Official HDF5 test suite: 379 of 383 valid files
 - Files written by this library are read back by the C library's `h5dump` in CI
@@ -504,7 +504,7 @@ GitHub Flow, described in [CONTRIBUTING.md](../../CONTRIBUTING.md): a branch fro
 
 ### What's the testing strategy?
 
-Test coverage is 82-95% per library package.
+Test coverage is 80-95% per library package.
 
 Kinds of tests:
 1. Unit tests of individual functions
