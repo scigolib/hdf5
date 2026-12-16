@@ -25,6 +25,9 @@ built with it needs no C toolchain and no HDF5 installation, on any platform Go 
 - **HDF5 2.0.0 file format**: superblock versions 0, 2 and 3 with checksum validation, read and write.
 - **Datasets**: compact, contiguous and chunked layouts; GZIP, Shuffle, Fletcher32 and LZF filters;
   partial reads by hyperslab and chunk-by-chunk iteration for data larger than memory.
+- **Appending to chunked datasets**: `DatasetWriter.AppendRows` adds rows to an extendible chunked
+  dataset without rewriting what is already written; each chunk is written once, and `Flush` (also
+  called by `Close`) makes the rows readable.
 - **Datatypes**: integers, floating point (including FP8 and bfloat16), fixed and variable-length
   strings, arrays, enums, compounds, references, opaque.
 - **Groups, attributes and links**: both group formats, compact and dense attribute storage, hard,
@@ -224,7 +227,7 @@ Measure your own workload with the benchmarks in `btree_rebalancing_bench_test.g
 
 ## Current Status
 
-v0.15.1. Library packages have 82–95% test coverage.
+v0.16.0. Library packages have 82–95% test coverage.
 
 ### Reading
 - **Files not on disk**: `OpenReader(io.ReaderAt, size)` for bytes in memory, an archive member, a
@@ -268,6 +271,9 @@ v0.15.1. Library packages have 82–95% test coverage.
 - Create datasets in contiguous and chunked layouts (compact-layout datasets are read, not
   written) and write every datatype above
 - Resize datasets with unlimited dimensions
+- Append rows to an extendible chunked dataset without rewriting it: `AppendRows` and `AppendRawRows`
+  write each chunk once, and `Flush` (also called by `Close`) makes the appended rows readable
+  (v0.16.0)
 - Variable-length strings and ragged arrays
 - Filters: GZIP, Shuffle, Fletcher32, LZF (BZIP2 is decompression-only)
 - Write, modify and delete attributes (compact and dense storage)
@@ -303,7 +309,7 @@ v0.15.1. Library packages have 82–95% test coverage.
   filters. A dataset that uses one fails with an error that wraps `ErrNotSupported`; earlier versions
   returned the undecoded bytes as values
 - A file whose groups form a hard-link cycle (a link back to an ancestor group) is refused by `Open`;
-  planned for v0.15.x
+  planned (see [ROADMAP.md](ROADMAP.md))
 - No SWMR (single writer, multiple readers) mode and no parallel I/O. Separate `File` values are
   independent; one `File` used from several goroutines needs the caller's synchronization
 
