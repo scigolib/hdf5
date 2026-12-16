@@ -30,13 +30,15 @@ func newBoundsTestSuperblock() *Superblock {
 }
 
 // newOversizeContiguousHeader builds an object header for a contiguous dataset
-// that claims oversizeElementCount elements of the datatype in dtMsg.
-func newOversizeContiguousHeader(dtMsg []byte) *ObjectHeader {
+// that claims oversizeElementCount elements of the datatype in dtMsg. dataSize
+// is the layout's stored size (nelmts × element size), which must match the
+// dataspace for the message to be a coherent v3 layout.
+func newOversizeContiguousHeader(dtMsg []byte, dataSize uint64) *ObjectHeader {
 	return &ObjectHeader{
 		Messages: []*HeaderMessage{
 			{Type: MsgDatatype, Data: dtMsg},
 			{Type: MsgDataspace, Data: buildDataspaceV1Message([]uint64{oversizeElementCount})},
-			{Type: MsgDataLayout, Data: buildContiguousLayoutMessage(0x1000, 0)},
+			{Type: MsgDataLayout, Data: buildContiguousLayoutMessage(0x1000, dataSize)},
 		},
 	}
 }
@@ -50,7 +52,7 @@ func newSmallReader() *bytes.Reader {
 // reader rejects a claimed 8,000,000-byte dataset inside a 64-byte file and
 // names both numbers in the error.
 func TestReadDatasetFloat64_ContiguousOversizeDataspace(t *testing.T) {
-	header := newOversizeContiguousHeader(buildFloat64DatatypeMessage())
+	header := newOversizeContiguousHeader(buildFloat64DatatypeMessage(), 8_000_000)
 
 	_, err := ReadDatasetFloat64(newSmallReader(), header, newBoundsTestSuperblock())
 
@@ -66,7 +68,7 @@ func TestReadDatasetFloat64_ContiguousOversizeDataspace(t *testing.T) {
 func TestReadDatasetCompound_ContiguousOversizeDataspace(t *testing.T) {
 	header := newOversizeContiguousHeader(fixtureCompoundBytes(4, []testCompoundMember{
 		{name: "id", offset: 0, dtClass: DatatypeFixed, dtSize: 4},
-	}))
+	}), 4_000_000)
 
 	_, err := ReadDatasetCompound(newSmallReader(), header, newBoundsTestSuperblock())
 
@@ -80,7 +82,7 @@ func TestReadDatasetCompound_ContiguousOversizeDataspace(t *testing.T) {
 // TestReadDatasetStrings_ContiguousOversizeDataspace verifies the bound in the
 // string reader: 1,000,000 four-byte strings is 4,000,000 bytes claimed.
 func TestReadDatasetStrings_ContiguousOversizeDataspace(t *testing.T) {
-	header := newOversizeContiguousHeader(buildCoverageFixedStringDatatypeMsg(4, 0))
+	header := newOversizeContiguousHeader(buildCoverageFixedStringDatatypeMsg(4, 0), 4_000_000)
 
 	_, err := ReadDatasetStrings(newSmallReader(), header, newBoundsTestSuperblock())
 
@@ -95,7 +97,7 @@ func TestReadDatasetStrings_ContiguousOversizeDataspace(t *testing.T) {
 // the variable-length reader: 1,000,000 sixteen-byte heap IDs is 16,000,000
 // bytes claimed.
 func TestReadDatasetVLenBytes_ContiguousOversizeDataspace(t *testing.T) {
-	header := newOversizeContiguousHeader(buildVLenDatatypeMessage(16))
+	header := newOversizeContiguousHeader(buildVLenDatatypeMessage(16), 16_000_000)
 
 	_, err := ReadDatasetVLenBytes(newSmallReader(), header, newBoundsTestSuperblock())
 

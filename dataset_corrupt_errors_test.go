@@ -50,7 +50,7 @@ func TestCorruptSize_ErrorsWrapErrCorrupt(t *testing.T) {
 		name, path string
 		want       string
 	}{
-		{"contiguous", contig, "read beyond end of file"},
+		{"contiguous", contig, "contiguous layout stores"},
 		{"chunk element size mismatch", chunked, "stored datatype size in chunk layout (8) does not match datatype description (1048584)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

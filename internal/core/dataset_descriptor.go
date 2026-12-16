@@ -326,7 +326,22 @@ func dataspaceElements(ds *DataspaceMessage) (uint64, error) {
 // storage must lie inside the file. The region is checked only when the
 // address is defined; an unallocated dataset has no storage yet (C reads the
 // fill value, H5Dcontig.c:399).
+//
+// Deviation, stricter: for layout messages from version 3 on, where the
+// contiguous storage size is stored, the size must equal nelmts × dt_size.
+// C checks that when it copies a layout (H5Olayout.c:1061-1066) but not in
+// its read path, which would let a crafted file read as millions of fill
+// values sized from the dataspace alone; the same rule is applied here when
+// the dataset is opened. dataBytes was overflow-checked when the descriptor
+// was built (buildDatasetDescriptor).
 func (d *DatasetDescriptor) validateContiguous(r io.ReaderAt, sb *Superblock) error {
+	// Layout messages from version 3 on store the contiguous storage size;
+	// versions 1 and 2 store none and C computes it from the dataspace.
+	if d.layout.Version >= 3 && d.layout.DataSize != d.dataBytes {
+		return fmt.Errorf("%w: contiguous layout stores %d bytes, but %d elements of %d bytes are %d bytes (H5Olayout.c:1065)",
+			utils.ErrCorrupt, d.layout.DataSize, d.nelmts, d.elemSize, d.dataBytes)
+	}
+
 	if d.layout.DataAddress == undefinedAddress {
 		return nil
 	}
