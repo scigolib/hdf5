@@ -32,6 +32,14 @@ This release adds appending rows to a chunked dataset created with first dimensi
 - `DatasetWriter.Close` flushes the rows appended with `AppendRows`, and returns `Flush`'s error. It
   did nothing before, and still does nothing to a dataset no rows have been appended to.
 
+### Fixed
+
+- A version 3 or later contiguous data layout whose stored size disagrees with the dataspace and
+  datatype (`nelmts × element size`) is now rejected as corrupt when the dataset is opened, as C
+  requires when it copies a layout (`H5Olayout.c:1061-1066`). Without the check, a fuzzed file whose
+  unallocated layout stored 12 bytes read as millions of fill-value elements sized from the
+  dataspace alone. Layout versions 1 and 2 store no size and are unchanged.
+
 ## [v0.15.1] - 2026-12-11
 
 ### Added
