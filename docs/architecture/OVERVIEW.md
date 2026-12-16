@@ -168,6 +168,11 @@ Close()
   (object header) to dense (fractal heap and version 2 B-tree) at eight attributes.
 - Dense attribute storage can be modified in place: the version 2 B-tree and the fractal heap are
   read, changed and written back.
+- Appending rows to a chunked dataset created with first dimension 0 and maximum `Unlimited` writes
+  each complete chunk once, when the rows that fill it arrive; a partial chunk persisted by `Flush` is
+  replaced if a later append completes it. `Flush` (also called by `Close`) writes the incomplete last
+  chunk padded to its full size, the dataspace, the chunk index and the end-of-file address. After the
+  first append the dataset refuses `Write`, `WriteRaw` and `Resize`.
 - Fields of 1, 2, 4 or 8 bytes: the sizes of addresses and lengths come from the superblock, and
   the readers take them as parameters instead of assuming 8 bytes.
 - Structures are recognised by their 4-byte signatures (`OHDR`, `TREE`, `BTHD`, `FHDB`, `HEAP`,

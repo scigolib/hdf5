@@ -4,7 +4,7 @@
 > `github.com/scigolib/hdf5`.
 
 This file is for AI coding agents and tools that write Go code against this library. Every
-identifier below was checked with `go doc` at v0.15.1, and the code blocks compile against it.
+identifier below was checked with `go doc` at v0.16.0, and the code blocks compile against it.
 
 ## What it is and when to use it
 
@@ -36,7 +36,12 @@ go get github.com/scigolib/hdf5
   with `hdf5.OpenReader(r io.ReaderAt, size int64)`; you keep ownership of the reader.
 - **Writing**: `hdf5.CreateForWrite(path, hdf5.CreateTruncate)` creates a file and
   `hdf5.OpenForWrite(path, hdf5.OpenReadWrite)` modifies an existing one. Both return a
-  `*hdf5.FileWriter`. Objects are named by absolute path (`"/run1/temperature"`).
+  `*hdf5.FileWriter`. Objects are named by absolute path (`"/run1/temperature"`). `CreateDataset`
+  accepts a dimension of 0 when `WithChunkDims` and `WithMaxDims` let the dataset grow in it (typically
+  `hdf5.Unlimited`), and `FileWriter.Root()` returns the root group as a `*hdf5.GroupWriter`. A chunked
+  dataset created with a zero first dimension and a maximum of `hdf5.Unlimited` grows with
+  `DatasetWriter.AppendRows`; each complete chunk is written once, and `Flush` (also run by `Close`)
+  makes the rows readable.
 - **Always** close what you open. Check the error of `FileWriter.Close()`: a written file is only
   complete after it.
 - Numeric data read with `Dataset.Read()` is **always `[]float64`**, flattened in row-major (C) order.
@@ -280,6 +285,12 @@ must equal the product of the dimensions. Filters (`WithGZIPCompression`, `WithS
 `WithFletcher32`) and `WithMaxDims` need `WithChunkDims`. `WriteAttribute` takes a scalar, a slice or a
 string, and replaces an attribute that already has that name. With `hdf5.WithScalarAttributes()` a
 single value is written with a scalar dataspace, as `H5Acreate` writes it.
+
+For a dataset that grows row by row, `AppendRows` takes a whole number of rows of the dataset's element
+type and `AppendRawRows` takes already encoded bytes; after the first append, `Write`, `WriteRaw` and
+`Resize` refuse the dataset, and a file reopened with `OpenForWrite` cannot be appended to. Each
+complete chunk is written once; a partial chunk persisted by `Flush` is replaced if a later append
+completes it.
 
 A compound dataset:
 

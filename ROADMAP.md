@@ -1,6 +1,6 @@
 # Roadmap
 
-> **Last updated**: 2026-12-11 · **Current release**: v0.15.1 (2026-12-11) · **Next**: the user-driven
+> **Last updated**: 2026-12-16 · **Current release**: v0.16.0 (2026-12-16) · **Next**: the user-driven
 > list under "What's next"
 
 A pure Go implementation of the HDF5 file format — reading and writing, no cgo and no C library.
@@ -11,7 +11,7 @@ The HDF5 C library is the reference for format behaviour; the user-facing descri
 
 ## What the library does today
 
-Verified against the code on 2026-11-14.
+Verified against the code on 2026-12-16.
 
 ### Reading
 
@@ -34,6 +34,8 @@ Verified against the code on 2026-11-14.
   existing files in place
 - Datasets in contiguous and chunked layouts (compact-layout datasets are read, not written), with
   resizing and unlimited dimensions
+- Appending rows to a chunked dataset created with first dimension 0 and maximum `Unlimited`
+  (`AppendRows`, `AppendRawRows`, `Flush`), each complete chunk written once
 - The datatypes above on write, including variable-length strings and ragged arrays
 - Groups: symbol-table groups and dense groups (`CreateDenseGroup`); hard, soft and external links;
   user-defined links are kept unchanged
@@ -59,7 +61,7 @@ Each is an explicit error, never silent corruption:
 - Official HDF5 test suite: 379 of 383 valid files
 - Files the writer produces are read back by the C library's `h5dump` in CI (c-interop job); the 386
   cross-build, two fuzz targets and `govulncheck` run on every push
-- 82–95% test coverage per library package; `golangci-lint` clean
+- 80–95% test coverage per library package; `golangci-lint` clean
 
 ---
 
@@ -78,6 +80,7 @@ Each is an explicit error, never silent corruption:
 | v0.14.3 | 2026-11-06 | Reader and writer aligned with the C library; sentinel errors, read limit |
 | v0.15.0 | 2026-11-07 | User blocks, recursive group delete, user-defined links in OpenForWrite |
 | v0.15.1 | 2026-12-11 | OpenReader, scalar attribute dataspaces, fixed-size string attributes, zero-extent datasets, root-group attributes; edge-chunk and validation fixes |
+| v0.16.0 | 2026-12-16 | Append rows to a chunked dataset that starts empty (first dimension 0, maximum `Unlimited`) without rewriting it (`AppendRows`, `AppendRawRows`, `Flush`) |
 
 ---
 
@@ -92,6 +95,9 @@ Each is an explicit error, never silent corruption:
 
 ## What's next
 
+**Shipped in v0.16.0** — appending rows to a chunked dataset created with first dimension 0 and maximum
+`Unlimited`, without rewriting it (`AppendRows`, `AppendRawRows`, `Flush`, #95).
+
 **Shipped in v0.15.1** — the approved batch (PRs #87–#93): `OpenReader`, the HDF5 2.2.0 upstream
 sync, stricter variable-length validation and the fixes; alongside them scalar attribute dataspaces
 (`WithScalarAttributes`), fixed-size string attributes (`FixedStringValue`), zero-extent datasets and
@@ -99,7 +105,6 @@ sync, stricter variable-length validation and the fixes; alongside them scalar a
 
 **Then, by the needs of the users we know of:**
 
-- Appending rows to an extendible chunked dataset (`AppendRows`/`Flush`, PR #95)
 - The upstream sync to HDF5 2.3.0 (2.2.0 is the current pin)
 - The chunk B-tree sentinel key must carry the element size — C parity for readers that scan for
   the last chunk (libmysofa does)
