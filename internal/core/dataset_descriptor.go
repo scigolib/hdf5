@@ -281,30 +281,36 @@ func buildDatasetDescriptor(
 			utils.ErrCorrupt, layout.DataSize, nelmts, elemSize, dataBytes)
 	}
 
-	switch {
-	case efl != nil:
-		// C runs the EFL init callback instead of the layout's own
-		// (H5Dlayout.c:469, H5D__efl_init).
-		err = d.validateExternal()
-	case layout.Class == LayoutContiguous:
-		err = d.validateContiguous(r, sb)
-	case layout.Class == LayoutCompact:
-		err = d.validateCompact()
-	case layout.Class == LayoutChunked:
-		if err = d.validateChunked(); err != nil {
-			err = fmt.Errorf("chunked layout (index at 0x%X): %w", layout.DataAddress, err)
-		}
-	case layout.Class == LayoutVirtual:
-		err = fmt.Errorf("virtual dataset layout: %w", utils.ErrNotSupported)
-	default:
-		err = fmt.Errorf("%w: unknown layout class %d", utils.ErrCorrupt, layout.Class)
-	}
-
-	if err != nil {
+	if err := d.validateLayout(r, sb); err != nil {
 		return nil, err
 	}
 
 	return d, nil
+}
+
+// validateLayout runs the storage validation of the layout class, as
+// H5D__layout_oh_read (H5Dlayout.c:417) runs the class's init callback
+// (H5Dlayout.c:475). An External File List replaces the layout's own callback
+// (H5Dlayout.c:469, H5D__efl_init).
+func (d *DatasetDescriptor) validateLayout(r io.ReaderAt, sb *Superblock) error {
+	switch {
+	case d.efl != nil:
+		return d.validateExternal()
+	case d.layout.Class == LayoutContiguous:
+		return d.validateContiguous(r, sb)
+	case d.layout.Class == LayoutCompact:
+		return d.validateCompact()
+	case d.layout.Class == LayoutChunked:
+		if err := d.validateChunked(); err != nil {
+			return fmt.Errorf("chunked layout (index at 0x%X): %w", d.layout.DataAddress, err)
+		}
+
+		return nil
+	case d.layout.Class == LayoutVirtual:
+		return fmt.Errorf("virtual dataset layout: %w", utils.ErrNotSupported)
+	default:
+		return fmt.Errorf("%w: unknown layout class %d", utils.ErrCorrupt, d.layout.Class)
+	}
 }
 
 // dataspaceElements returns the number of elements a dataspace describes, the
