@@ -1,6 +1,6 @@
 # Roadmap
 
-> **Last updated**: 2026-12-17 · **Current release**: v0.16.0 (2026-12-16) · **Next**: the user-driven
+> **Last updated**: 2026-12-17 · **Current release**: v0.16.1 (2026-12-17) · **Next**: the user-driven
 > list under "What's next"
 
 A pure Go implementation of the HDF5 file format — reading and writing, no cgo and no C library.
@@ -80,6 +80,7 @@ Each is an explicit error, never silent corruption:
 | v0.15.0 | 2026-11-07 | User blocks, recursive group delete, user-defined links in OpenForWrite |
 | v0.15.1 | 2026-12-11 | OpenReader, scalar attribute dataspaces, fixed-size string attributes, zero-extent datasets, root-group attributes; edge-chunk and validation fixes |
 | v0.16.0 | 2026-12-16 | Append rows to a chunked dataset that starts empty (first dimension 0, maximum `Unlimited`) without rewriting it (`AppendRows`, `AppendRawRows`, `Flush`) |
+| v0.16.1 | 2026-12-17 | `ReadCompound` reads compound datasets with variable-length string members |
 
 ---
 
@@ -93,6 +94,9 @@ Each is an explicit error, never silent corruption:
 ---
 
 ## What's next
+
+**Shipped in v0.16.1** — `ReadCompound` reads compound datasets with variable-length string members
+(the record's length, heap reference and heap object size are checked as the C library does).
 
 **Shipped in v0.16.0** — appending rows to a chunked dataset created with first dimension 0 and maximum
 `Unlimited`, without rewriting it (`AppendRows`, `AppendRawRows`, `Flush`, #95).
