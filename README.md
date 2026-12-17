@@ -30,7 +30,7 @@ built with it needs no C toolchain and no HDF5 installation, on any platform Go 
   appended to), without rewriting it; each complete chunk is written once, and `Flush` (also called by
   `Close`) makes the rows readable.
 - **Datatypes**: integers, floating point (including FP8 and bfloat16), fixed and variable-length
-  strings, arrays, enums, compounds, references, opaque.
+  strings, arrays, enums, compounds (variable-length string members are read), references, opaque.
 - **Groups, attributes and links**: both group formats, compact and dense attribute storage, hard,
   soft and external links.
 - **Reading without a file on disk**: `OpenReader(io.ReaderAt, size)` reads bytes in memory, an
@@ -251,7 +251,8 @@ v0.16.0. Library packages have 80–95% test coverage.
   - Integers (8 to 64 bits, signed and unsigned), float32 and float64
   - FP8 (E4M3, E5M2) and bfloat16
   - Strings: fixed-length (null-terminated, null-padded, space-padded) and variable-length
-  - Arrays, enums, compounds (nested), object and region references, opaque
+  - Arrays, enums, compounds (nested; variable-length string members are read as `string`),
+    object and region references, opaque
 
 - **Attributes**: compact and dense storage, on groups and datasets (`Attributes`, `ReadAttribute`)
 

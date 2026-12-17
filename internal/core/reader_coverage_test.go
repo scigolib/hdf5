@@ -541,7 +541,7 @@ func TestReadVariableString_FullSuccessPath(t *testing.T) {
 	// Build a Global Heap Collection at address 0x100.
 	const heapAddr = uint64(0x0100)
 	stringVal := "compound_vlen"
-	stringData := append([]byte(stringVal), 0) // null-terminated
+	stringData := []byte(stringVal)
 
 	buf := make([]byte, 0x0300)
 	gcol := buf[0x0100:]
@@ -557,10 +557,11 @@ func TestReadVariableString_FullSuccessPath(t *testing.T) {
 
 	reader := bytes.NewReader(buf)
 
-	// Global heap reference: heap_address (8 bytes) + object_index (4 bytes).
-	refData := make([]byte, 12)
-	binary.LittleEndian.PutUint64(refData[0:8], heapAddr)
-	binary.LittleEndian.PutUint32(refData[8:12], 1)
+	// Vlen record: length (4 bytes) + heap_address (8 bytes) + object_index (4 bytes).
+	refData := make([]byte, 16)
+	binary.LittleEndian.PutUint32(refData[0:4], uint32(len(stringData)))
+	binary.LittleEndian.PutUint64(refData[4:12], heapAddr)
+	binary.LittleEndian.PutUint32(refData[12:16], 1)
 
 	str, err := readVariableString(reader, refData, sb)
 	require.NoError(t, err)
@@ -576,7 +577,7 @@ func TestReadVariableString_FullSuccessPath_4ByteOffset(t *testing.T) {
 
 	const heapAddr = uint64(0x40)
 	stringVal := "four_byte"
-	stringData := append([]byte(stringVal), 0)
+	stringData := []byte(stringVal)
 
 	buf := make([]byte, 0x200)
 	gcol := buf[0x40:]
@@ -595,10 +596,11 @@ func TestReadVariableString_FullSuccessPath_4ByteOffset(t *testing.T) {
 
 	reader := bytes.NewReader(buf)
 
-	// With offsetSize=4: heap_address(4) + object_index(4) = 8 bytes.
-	refData := make([]byte, 8)
-	binary.LittleEndian.PutUint32(refData[0:4], uint32(heapAddr))
-	binary.LittleEndian.PutUint32(refData[4:8], 1)
+	// With offsetSize=4: length(4) + heap_address(4) + object_index(4) = 12 bytes.
+	refData := make([]byte, 12)
+	binary.LittleEndian.PutUint32(refData[0:4], uint32(len(stringData)))
+	binary.LittleEndian.PutUint32(refData[4:8], uint32(heapAddr))
+	binary.LittleEndian.PutUint32(refData[8:12], 1)
 
 	str, err := readVariableString(reader, refData, sb)
 	require.NoError(t, err)
@@ -615,9 +617,9 @@ func TestReadVariableString_HeapCollectionError(t *testing.T) {
 	buf := make([]byte, 0x200)
 	copy(buf[0x100:0x104], "XXXX") // invalid signature
 
-	refData := make([]byte, 12)
-	binary.LittleEndian.PutUint64(refData[0:8], 0x100)
-	binary.LittleEndian.PutUint32(refData[8:12], 1)
+	refData := make([]byte, 16)
+	binary.LittleEndian.PutUint64(refData[4:12], 0x100)
+	binary.LittleEndian.PutUint32(refData[12:16], 1)
 
 	_, err := readVariableString(bytes.NewReader(buf), refData, sb)
 	require.Error(t, err)
@@ -645,9 +647,10 @@ func TestReadVariableString_ObjectNotFound(t *testing.T) {
 	copy(gcol[objOffset+16:objOffset+19], "abc")
 
 	// Request object index 42 -- does not exist.
-	refData := make([]byte, 12)
-	binary.LittleEndian.PutUint64(refData[0:8], 0x100)
-	binary.LittleEndian.PutUint32(refData[8:12], 42)
+	refData := make([]byte, 16)
+	binary.LittleEndian.PutUint32(refData[0:4], 3)
+	binary.LittleEndian.PutUint64(refData[4:12], 0x100)
+	binary.LittleEndian.PutUint32(refData[12:16], 42)
 
 	_, err := readVariableString(bytes.NewReader(buf), refData, sb)
 	require.Error(t, err)

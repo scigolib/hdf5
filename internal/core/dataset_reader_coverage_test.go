@@ -547,8 +547,8 @@ func TestCollectAllChunks_MultiDimensional(t *testing.T) {
 func TestReadVariableString_NullRef(t *testing.T) {
 	sb := &Superblock{OffsetSize: 8, LengthSize: 8, Endianness: binary.LittleEndian}
 
-	// Build data with null heap address (all zeros): 8 bytes address + 4 bytes index.
-	data := make([]byte, 12)
+	// Vlen record with a null heap address: 4-byte length + 8-byte address + 4-byte index, all zeros.
+	data := make([]byte, 16)
 
 	str, err := readVariableString(bytes.NewReader(make([]byte, 1024)), data, sb)
 	require.NoError(t, err)
@@ -559,10 +559,10 @@ func TestReadVariableString_NullRef(t *testing.T) {
 func TestReadVariableString_InvalidHeapAddress(t *testing.T) {
 	sb := &Superblock{OffsetSize: 8, LengthSize: 8, Endianness: binary.LittleEndian}
 
-	// Build data with non-null heap address pointing to invalid location.
-	data := make([]byte, 12)
-	binary.LittleEndian.PutUint64(data[0:8], 0x99999999) // Invalid address
-	binary.LittleEndian.PutUint32(data[8:12], 1)         // Object index
+	// Build a vlen record with a non-null heap address pointing to an invalid location.
+	data := make([]byte, 16)
+	binary.LittleEndian.PutUint64(data[4:12], 0x99999999) // Invalid heap address
+	binary.LittleEndian.PutUint32(data[12:16], 1)         // Object index
 
 	_, err := readVariableString(bytes.NewReader(make([]byte, 256)), data, sb)
 	require.Error(t, err)
@@ -572,8 +572,8 @@ func TestReadVariableString_InvalidHeapAddress(t *testing.T) {
 func TestReadVariableString_4ByteOffset(t *testing.T) {
 	sb := &Superblock{OffsetSize: 4, LengthSize: 4, Endianness: binary.LittleEndian}
 
-	// Null reference with 4-byte offsets: 4 bytes address + 4 bytes index.
-	data := make([]byte, 8)
+	// Null reference with 4-byte offsets: 4-byte length + 4-byte address + 4-byte index.
+	data := make([]byte, 12)
 
 	str, err := readVariableString(bytes.NewReader(make([]byte, 256)), data, sb)
 	require.NoError(t, err)

@@ -346,8 +346,9 @@ func extractString(data []byte, paddingType uint8) string {
 }
 
 // readVariableString reads a variable-length string from the Global Heap, with
-// the default read limit. The data contains a Global Heap reference:
-// heap_address (offset_size bytes) + object_index (4 bytes).
+// the default read limit. On disk a VL element is a 4-byte little-endian
+// sequence length followed by the blob ID: heap_address (offset_size bytes) +
+// object_index (4 bytes) (H5Tvlen.c:299-303).
 func readVariableString(r io.ReaderAt, data []byte, sb *Superblock) (string, error) {
 	return newHeapReader(r, sb, utils.DefaultReadLimit).readString(data)
 }
@@ -411,14 +412,30 @@ func (h *heapReader) object(addr uint64, index uint32) ([]byte, error) {
 	return obj.Data, nil
 }
 
-// readString dereferences a variable-length string reference.
+// readString dereferences a variable-length string member.
+//
+// On disk a VL element is a 4-byte little-endian sequence length followed by
+// the blob ID: heap address (OffsetSize bytes) and 4-byte object index
+// (H5Tvlen.c:299-303). The length is the string's byte count without a
+// terminator; H5T__vlen_disk_isnull and H5T__vlen_disk_read skip the four
+// bytes (H5Tvlen.c:756, :835) and H5VL__native_blob_get requires the heap
+// object size to equal the sequence length (H5VLnative_blob.c:120).
 func (h *heapReader) readString(data []byte) (string, error) {
-	ref, err := ParseGlobalHeapReference(data, int(h.sb.OffsetSize))
+	offsetSize := int(h.sb.OffsetSize)
+	need := 4 + offsetSize + 4
+	if len(data) < need {
+		return "", fmt.Errorf("%w: insufficient data for vlen string: got %d bytes, need %d (length + global heap reference)",
+			utils.ErrCorrupt, len(data), need)
+	}
+	declaredLen := binary.LittleEndian.Uint32(data[0:4])
+
+	ref, err := ParseGlobalHeapReference(data[4:], offsetSize)
 	if err != nil {
 		return "", fmt.Errorf("failed to parse global heap reference: %w", err)
 	}
 
-	// Check for null reference (address 0 typically means empty/null string).
+	// Heap address 0 is the "nil" value; C checks only the address
+	// (H5VL_BLOB_ISNULL, H5VLnative_blob.c:154-163).
 	if ref.HeapAddress == 0 {
 		return "", nil
 	}
@@ -428,7 +445,13 @@ func (h *heapReader) readString(data []byte) (string, error) {
 		return "", err
 	}
 
-	// Variable-length strings are typically null-terminated.
+	if uint64(len(obj)) != uint64(declaredLen) {
+		return "", fmt.Errorf("%w: vlen string length %d does not match global heap object size %d at 0x%X (index %d)",
+			utils.ErrCorrupt, declaredLen, len(obj), ref.HeapAddress, ref.ObjectIndex)
+	}
+
+	// A valid writer stores exactly the string bytes; tolerate a trailing NUL
+	// terminator if a producer included one.
 	end := len(obj)
 	for end > 0 && obj[end-1] == 0 {
 		end--

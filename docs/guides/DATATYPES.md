@@ -323,6 +323,12 @@ v0.14.2 and earlier returned them as `int32` and `int64`, so values above 2^31 (
 read as negative numbers. A type assertion written for the old types now panics: use a type
 switch.
 
+**Variable-length string members**: `ReadCompound` reads a `H5T_STRING` member with
+`STRSIZE H5T_VARIABLE` as a Go `string`. On disk the member is a 4-byte length followed by the
+global heap reference (`H5Tvlen.c:299-303`); a truncated record or a length that disagrees with the
+heap object fails with `ErrCorrupt`. Writing a compound with a variable-length member is not
+supported yet.
+
 ### Writing Compound Datasets
 
 Describe the type with `NewCompoundType` (explicit member offsets and total size, like a C
