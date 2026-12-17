@@ -1,6 +1,6 @@
 # Roadmap
 
-> **Last updated**: 2026-12-16 · **Current release**: v0.16.0 (2026-12-16) · **Next**: the user-driven
+> **Last updated**: 2026-12-17 · **Current release**: v0.16.0 (2026-12-16) · **Next**: the user-driven
 > list under "What's next"
 
 A pure Go implementation of the HDF5 file format — reading and writing, no cgo and no C library.
@@ -11,7 +11,7 @@ The HDF5 C library is the reference for format behaviour; the user-facing descri
 
 ## What the library does today
 
-Verified against the code on 2026-12-16.
+Verified against the code on 2026-12-17.
 
 ### Reading
 
@@ -24,7 +24,7 @@ Verified against the code on 2026-12-16.
 - External raw data files, opt-in with `File.SetExternalFilePrefix`
 - Filters: GZIP, Shuffle, Fletcher32, LZF, BZIP2
 - Datatypes: integers, floating point (including FP8 and bfloat16), fixed and variable-length
-  strings, arrays, enums, compounds, references, opaque
+  strings, arrays, enums, compounds (variable-length string members are read), references, opaque
 - Attributes in compact and dense storage; hyperslab selection; chunk-by-chunk iteration for data
   larger than memory
 
@@ -52,7 +52,6 @@ Each is an explicit error, never silent corruption:
 - Virtual datasets; SWMR; parallel I/O; the family and multi file drivers
 - Compact-layout datasets are not written
 - `Open` refuses a file whose groups form a hard-link cycle
-- `ReadCompound` does not yet read a compound with a variable-length member
 - A new file's root group gets a one-leaf B-tree where the C library writes an empty one — the
   files are valid, just not byte-identical there
 
@@ -111,7 +110,6 @@ sync, stricter variable-length validation and the fixes; alongside them scalar a
 - Dimension scales (H5DS) as a public API — required for NetCDF-4 and the CF conventions
 - Hard-link cycles: open and walk such a file instead of refusing it
 - A new file's root group created the way the C library creates it
-- `ReadCompound` with a variable-length member
 - HDF5 2.2.0 superblock validation and test fixtures
 
 Out of scope for now: SWMR, parallel I/O, virtual datasets, SZIP.

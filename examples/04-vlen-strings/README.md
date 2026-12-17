@@ -1,18 +1,19 @@
 # Example 04: Variable-Length Strings
 
-> **Demonstrates Global Heap and variable-length string support**
+> **Reading a compound dataset whose string member is stored in the Global Heap**
 
 ## What This Example Demonstrates
 
-- Opening files with variable-length strings
-- Global Heap functionality
-- String storage architecture
-- Address tracking
+- Opening a file with variable-length strings (`testdata/vlen_strings.h5`)
+- Reading a compound dataset with `Dataset.ReadCompound`
+- Resolving variable-length string members through the Global Heap
 
 ## Quick Start
 
+Run from the `examples/` directory:
+
 ```bash
-go run main.go
+go run ./04-vlen-strings
 ```
 
 ## What You'll See
@@ -20,173 +21,52 @@ go run main.go
 ```
 Opening HDF5 file with variable-length strings: ../testdata/vlen_strings.h5
 
-File opened successfully. Superblock version: 2
+File opened successfully. Superblock version: 0
 Offset size: 8 bytes
 Length size: 8 bytes
 
-=== Dataset: /vlen_strings ===
-Address: 0x800
-✓ Global Heap support implemented!
-  - ParseGlobalHeapReference: Extracts heap address + object index
-  - ReadGlobalHeapCollection: Loads heap collection from file
-  - GetObject: Retrieves string data from heap
-
-Variable-length string support is ready! 🎯
+=== Dataset: /compound_with_vlen ===
+Address: 0x320
+  [0] id=1 name="Alice" value=3.14
+  [1] id=2 name="Bob" value=2.71
+  [2] id=3 name="Charlie Brown" value=1.41
+  [3] id=4 name="" value=0
+  [4] id=5 name="This is a very long string to test heap storage" value=9.99
 ```
 
-## What is Global Heap?
+The dataset type is `{ int32 id; vlen string name; float64 value }`. `ReadCompound` returns one
+`map[string]interface{}` per record; the variable-length `name` member comes back as a Go `string`.
 
-**Global Heap** is HDF5's storage mechanism for variable-length data:
+## How a Variable-Length String Is Stored
 
-- **Variable-length strings**: Different string lengths
-- **Variable-length arrays**: Different array sizes
-- **Object references**: Pointers to other objects
+The string bytes live in a **Global Heap** collection shared by the file. In a dataset record the
+member is a fixed-size descriptor:
 
-### Storage Architecture
+| Bytes | Meaning |
+|-------|---------|
+| 0–3 | string length in bytes (little-endian, no terminator) |
+| next `offset_size` bytes (8 in this file) | Global Heap collection address |
+| next 4 bytes | object index inside that collection |
 
-```
-Dataset → Global Heap Reference → Global Heap → String Data
-```
+For example, the first record has length `5`, heap address `0x88C` and object index `1`; object 1
+of the collection at `0x88C` is the five bytes `Alice`. An empty string is an object of size 0; a
+null reference has heap address 0.
 
-**Example**:
-```
-Dataset contains:
-  Reference 1: {heap_addr: 0x1000, object_index: 0}
-  Reference 2: {heap_addr: 0x1000, object_index: 1}
+This layout is the same for variable-length sequences and strings on disk (HDF5 C library:
+`H5Tvlen.c`, `H5T__vlen_disk_read`). The reader checks that the declared length matches the heap
+object size and reports a truncated or inconsistent record as `hdf5.ErrCorrupt`.
 
-Global Heap at 0x1000:
-  Object 0: "Hello World"
-  Object 1: "Variable Length String"
-```
+## Practical Notes
 
-## Global Heap Functions
-
-### 1. Parse Reference
-
-```go
-// Extract heap address and object index from reference bytes
-heapAddr, objIndex := ParseGlobalHeapReference(refBytes, superblock)
-```
-
-### 2. Load Heap Collection
-
-```go
-// Read entire Global Heap collection from file
-collection := ReadGlobalHeapCollection(file, heapAddr, superblock)
-```
-
-### 3. Get Object
-
-```go
-// Retrieve specific object data
-stringData := collection.GetObject(objIndex)
-```
-
-## Use Cases
-
-### Reading Variable-Length Strings
-
-```go
-// When reading datasets with vlen strings:
-strings, err := ds.ReadStrings()
-if err != nil {
-    log.Fatal(err)
-}
-
-// strings is []string with different lengths:
-// ["short", "a much longer string", "x"]
-```
-
-### Compound Types with VLen Strings
-
-```go
-// Compound type with vlen string field:
-// {
-//   "id": int32,
-//   "name": variable-length string
-// }
-
-compounds, err := ds.ReadCompound()
-// Each compound contains string field resolved via Global Heap
-```
-
-## Fixed vs Variable-Length Strings
-
-| Type | Storage | Example |
-|------|---------|---------|
-| **Fixed** | In dataset directly | All strings padded to 20 bytes |
-| **Variable** | Global Heap references | Each string has natural length |
-
-**Python h5py Example**:
-
-```python
-import h5py
-
-with h5py.File('strings.h5', 'w') as f:
-    # Fixed-length (20 bytes each)
-    dt = h5py.string_dtype(encoding='utf-8', length=20)
-    f.create_dataset('fixed', data=['hello', 'world'], dtype=dt)
-
-    # Variable-length (via Global Heap)
-    dt = h5py.string_dtype(encoding='utf-8')
-    f.create_dataset('variable', data=['short', 'much longer string'], dtype=dt)
-```
-
-## Technical Details
-
-### Global Heap Collection Structure
-
-```
-+------------------------+
-| Signature: "GCOL"      |
-+------------------------+
-| Version                |
-+------------------------+
-| Collection size        |
-+------------------------+
-| Object 0 offset        |
-| Object 0 size          |
-| Object 0 data          |
-+------------------------+
-| Object 1 offset        |
-| Object 1 size          |
-| Object 1 data          |
-+------------------------+
-| ...                    |
-+------------------------+
-```
-
-### Reference Format
-
-8 or 16 bytes depending on offset size:
-```
-Bytes 0-7/15: Global Heap address
-Bytes 8-11/16-19: Object index
-```
-
-## Troubleshooting
-
-### "unsupported datatype: vlen string" Error
-
-**Cause**: Very old implementation or custom vlen format.
-
-**Solution**: File an issue with your HDF5 file for investigation.
-
-### String Appears Garbled
-
-**Cause**: Encoding mismatch (ASCII vs UTF-8).
-
-**Solution**: Verify encoding with h5dump:
-```bash
-h5dump -d /dataset file.h5
-```
+- `ReadVLenBytes` reads a dataset whose own type is variable-length and returns one `[]byte` per
+  element (`string(b)` gives the Go string). `ReadCompound` handles variable-length string members
+  inside compound datasets.
+- `ReadStrings` reads fixed-length string datasets only.
+- The library reads compound datasets with variable-length string members; writing a compound with
+  a variable-length member is not supported yet.
 
 ## Next Steps
 
-- **[Example 05](../05-comprehensive/)** - Complete feature demo
-- **[Datatypes Guide](../../docs/guides/DATATYPES.md)** - String type details
-- **[Reading Data Guide](../../docs/guides/READING_DATA.md)** - String reading
-
----
-
-*Part of the HDF5 Go Library v0.10.0-beta*
+- **[Example 05](../05-comprehensive/)** — object tree and dataset information
+- **[Datatypes Guide](../../docs/guides/DATATYPES.md)** — compound and string type details
+- **[Reading Data Guide](../../docs/guides/READING_DATA.md)** — reading datasets and attributes

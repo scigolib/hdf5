@@ -304,8 +304,9 @@ func TestParseMemberValue_VariableString_NullRef(t *testing.T) {
 	}
 	sb := &Superblock{OffsetSize: 8, LengthSize: 8, Endianness: binary.LittleEndian}
 
-	// Global heap reference: 8 bytes address (all zeros) + 4 bytes index.
-	data := make([]byte, 12)
+	// Vlen record: 4-byte length + 8-byte heap address + 4-byte index, all
+	// zero (null reference).
+	data := make([]byte, 16)
 
 	val, err := parseMemberValue(data, dt, bytes.NewReader(data), sb)
 	require.NoError(t, err)
@@ -479,8 +480,8 @@ func TestParseCompoundData_MultipleElements(t *testing.T) {
 func TestReadVariableString_NullHeapAddress(t *testing.T) {
 	sb := &Superblock{OffsetSize: 8, LengthSize: 8, Endianness: binary.LittleEndian}
 
-	// Global heap reference: 8 bytes address (zeros) + 4 bytes object index.
-	data := make([]byte, 12)
+	// Vlen record: 4-byte length + 8-byte heap address (zeros) + 4-byte object index.
+	data := make([]byte, 16)
 
 	result, err := readVariableString(bytes.NewReader(data), data, sb)
 	require.NoError(t, err)
@@ -502,7 +503,7 @@ func TestReadVariableString_InvalidOffsetSize(t *testing.T) {
 func TestReadVariableString_InsufficientData(t *testing.T) {
 	sb := &Superblock{OffsetSize: 8, LengthSize: 8, Endianness: binary.LittleEndian}
 
-	// Only 4 bytes, need 12 (8 + 4).
+	// Only 4 bytes (the length), need 16 (4 + 8 + 4).
 	data := make([]byte, 4)
 
 	_, err := readVariableString(bytes.NewReader(data), data, sb)

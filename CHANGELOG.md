@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- `ReadCompound` now reads a compound dataset with a variable-length string member. On disk a
+  variable-length element is a 4-byte sequence length followed by the global heap reference
+  (`H5Tvlen.c:299-303`); the compound reader passed the record from its first byte to the heap
+  reference parser, so the address was assembled from the length and part of the real address and
+  the read failed (`testdata/vlen_strings.h5` `/compound_with_vlen`). The reader now bounds-checks
+  the record, skips the length, and rejects a truncated record or a length that disagrees with the
+  heap object size as `ErrCorrupt`, as the C library does (`H5Tvlen.c:823-844`,
+  `H5VLnative_blob.c:120`). Reading only: writing a compound with a variable-length member is still
+  not supported.
+
 ## [v0.16.0] - 2026-12-16
 
 This release adds appending rows to a chunked dataset created with first dimension 0 and maximum

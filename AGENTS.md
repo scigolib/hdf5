@@ -176,6 +176,11 @@ element (`string(b)` gives the Go string), and it reads any other variable-lengt
 `ReadStrings` and `ReadCompound` return an error on a dataset of another type; use `Datatype()` to
 choose.
 
+In a compound dataset `ReadCompound` reads a variable-length string member as a Go `string`; a
+truncated variable-length record or one whose length disagrees with its global heap object fails
+with `ErrCorrupt`. Other variable-length member types (sequences) and writing a compound with a
+variable-length member are not supported.
+
 ### Read part of a large dataset
 
 ```go
@@ -436,7 +441,7 @@ strings from the file; never use one as a file system path without sanitizing it
 |---|---|---|---|
 | integers 8 to 64 bits, signed and unsigned; float32, float64 | `Read`, `ReadSlice`, `ReadHyperslab` | `[]float64` (uint64 and int64 above 2^53 lose precision) | `hdf5.Int8` to `hdf5.Int64`, `hdf5.Uint8` to `hdf5.Uint64`, `hdf5.Float32`, `hdf5.Float64` with a slice of the same Go type |
 | fixed-length string | `ReadStrings` | `[]string` | `hdf5.String` with `WithStringSize`, `[]string` |
-| compound | `ReadCompound` | `[]map[string]interface{}` | `CreateCompound` with `NewPackedCompoundType`, `[]map[string]any` |
+| compound | `ReadCompound` | `[]map[string]interface{}` (variable-length string members as `string`) | `CreateCompound` with `NewPackedCompoundType`, `[]map[string]any` |
 | variable-length data | `ReadVLenBytes` | `[][]byte` | `hdf5.VLen*` types, see the datatypes guide |
 | array of a numeric type | `Read` | flattened `[]float64`, array dimensions innermost | `hdf5.Array*` with `WithArrayDims` |
 | enum, opaque, references, FP8, bfloat16 | `Datatype()` describes them | see [docs/guides/DATATYPES.md](docs/guides/DATATYPES.md) | `hdf5.Enum*` with `WithEnumValues`, `hdf5.Opaque` with `WithOpaqueTag` |
