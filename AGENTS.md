@@ -4,7 +4,7 @@
 > `github.com/scigolib/hdf5`.
 
 This file is for AI coding agents and tools that write Go code against this library. Every
-identifier below was checked with `go doc` at v0.16.0, and the code blocks compile against it.
+identifier below was checked with `go doc` at v0.16.1, and the code blocks compile against it.
 
 ## What it is and when to use it
 
