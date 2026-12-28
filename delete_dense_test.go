@@ -143,7 +143,7 @@ func TestCInterop_DeleteFreesDenseAttributes(t *testing.T) {
 			writeDeleteDenseFile(t, f.with, group, false)
 			writeDeleteDenseFile(t, f.without, group, true)
 			if corder {
-				indexCreationOrder(t, f.with, "/d", attrNames())
+				indexCreationOrder(t, f.with, attrNames())
 			}
 			return f
 		}
@@ -185,7 +185,7 @@ func TestCInterop_DeleteFreesDenseAttributes(t *testing.T) {
 		{"c/dataset_corder_indexed", copied(func(t *testing.T, dir string) string {
 			src := filepath.Join(dir, "corder.h5")
 			writeDeleteDenseFile(t, src, false, false)
-			indexCreationOrder(t, src, "/d", attrNames())
+			indexCreationOrder(t, src, attrNames())
 			return src
 		}, "/d"), false},
 		// 100 attributes: h5copy lays them out in a heap with a root

@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- Writing more than 240 attributes to one object (a group, the root group or a dataset) no longer
+  fails with `b-tree node is full` (issue #113). The dense attribute name index (type 8) and
+  creation-order index (type 9) are now real multi-level v2 B-trees. A full node is balanced with
+  its siblings or split exactly as the C library does (`H5B2__redistribute2`/`3`,
+  `H5B2__split1`, `H5B2__split_root`), with internal `BTIN` nodes, per-depth record counts, child
+  pointers and lookup3 checksums in the on-disk layout (`H5B2cache.c`). Read-modify-write
+  (`OpenForWrite`) loads trees of any depth, rewrites the nodes at their addresses and allocates
+  new nodes for splits, writing new nodes first and the header last. Single-leaf files are
+  byte-compatible as before, and C tools (`h5dump`) read the resulting trees. Deleting attributes
+  or links from a multi-level index is refused with `ErrNotSupported` before anything is written;
+  multi-level deletion is tracked as follow-up work.
+
+  The same B-tree engine supports link name indexes (type 5), but dense link storage still keeps
+  its single-leaf contract and returns `ErrNotSupported` when a split or a multi-level tree is
+  needed. Modifying C-written dense storage whose fractal heap has an indirect root is not
+  supported yet: it returns `ErrNotSupported` without touching the file; this is mandatory
+  follow-up work.
+
+- Dense-index B-tree headers and node pointers now encode the total-record count and addresses
+  with the superblock's length and offset sizes, and the writer loader reuses the reader's v2
+  B-tree validation, so files with 4- and 8-byte sizes load and write consistently.
+
 ## [v0.16.1] - 2026-12-17
 
 ### Fixed

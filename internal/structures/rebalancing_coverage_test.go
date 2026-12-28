@@ -1395,7 +1395,7 @@ func TestDeleteRecordLazy_TriggersBatchRebalance(t *testing.T) {
 
 	// Delete records until we go below minRecords threshold.
 	minRecords := bt.calculateMinRecords()
-	deletionsNeeded := len(bt.records) - minRecords + 1
+	deletionsNeeded := len(bt.GetRecords()) - minRecords + 1
 
 	for i := 0; i < deletionsNeeded; i++ {
 		if err := bt.DeleteRecordLazy(fmt.Sprintf("rec_%d", i)); err != nil {

@@ -156,6 +156,9 @@ func (ir *IncrementalRebalancer) isRunning() bool {
 //	btree.EnableIncrementalRebalancing(config)
 //	defer btree.StopIncrementalRebalancing()  // CRITICAL: Stop goroutine!
 func (bt *WritableBTreeV2) EnableIncrementalRebalancing(config IncrementalRebalancingConfig) error {
+	if bt.root != nil && bt.root.depth > 0 {
+		return fmt.Errorf("%w: rebalancing a multi-level B-tree", utils.ErrNotSupported)
+	}
 	// Check if lazy rebalancing enabled (prerequisite)
 	if !bt.IsLazyRebalancingEnabled() {
 		return fmt.Errorf("lazy rebalancing must be enabled first (prerequisite for incremental)")

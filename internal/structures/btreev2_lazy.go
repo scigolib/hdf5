@@ -254,24 +254,23 @@ func (bt *WritableBTreeV2) DeleteRecordLazy(name string) error {
 	if !bt.lazyEnabledLocked() {
 		return fmt.Errorf("lazy rebalancing not enabled, use EnableLazyRebalancing() first")
 	}
+	if bt.root != nil && bt.root.depth > 0 {
+		return fmt.Errorf("%w: deleting from a multi-level B-tree", utils.ErrNotSupported)
+	}
 
 	// Phase 1: Find and remove record (same as immediate rebalancing)
-	recordIndex, err := bt.findByName(name)
+	rec, found, err := bt.findByName(name)
 	if err != nil {
 		return err
 	}
-
-	if recordIndex == -1 {
+	if !found {
 		return fmt.Errorf("record not found for name: %s", name)
 	}
 
 	// Phase 2: Remove record from leaf (fast, no rebalancing!)
-	bt.records = append(bt.records[:recordIndex], bt.records[recordIndex+1:]...)
-	bt.leaf.Records = bt.records
-
-	// Update counts
-	bt.header.TotalRecords--
-	bt.header.NumRecordsRoot--
+	if err := bt.deleteLeafRecord(rec); err != nil {
+		return err
+	}
 
 	// Phase 3: Track underflow (no I/O)
 	bt.lazyState.PendingDeletes++
@@ -280,7 +279,7 @@ func (bt *WritableBTreeV2) DeleteRecordLazy(name string) error {
 	minRecords := bt.calculateMinRecords()
 
 	// Check if node is now underflow
-	if len(bt.records) < minRecords {
+	if bt.header.TotalRecords < bt2Count64(minRecords) {
 		// For MVP (single-leaf): Always 1 underflow node (the root)
 		// Future (multi-level): Track multiple underflow nodes
 		bt.lazyState.UnderflowCount = 1
@@ -347,6 +346,9 @@ func (bt *WritableBTreeV2) BatchRebalance() error {
 
 // batchRebalanceLocked is BatchRebalance for a caller that holds bt.lazyMu.
 func (bt *WritableBTreeV2) batchRebalanceLocked() error {
+	if bt.root != nil && bt.root.depth > 0 {
+		return fmt.Errorf("%w: rebalancing a multi-level B-tree", utils.ErrNotSupported)
+	}
 	if bt.lazyState == nil {
 		return nil // No lazy state, nothing to rebalance
 	}

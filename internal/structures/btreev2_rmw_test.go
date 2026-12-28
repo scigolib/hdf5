@@ -44,7 +44,7 @@ func TestBTreeV2LoadFromFile(t *testing.T) {
 		}
 
 		// Verify initial state
-		assert.Equal(t, 5, len(bt.records))
+		assert.Equal(t, 5, len(bt.GetRecords()))
 		assert.Equal(t, uint64(5), bt.header.TotalRecords)
 		assert.Equal(t, uint16(5), bt.header.NumRecordsRoot)
 
@@ -69,7 +69,7 @@ func TestBTreeV2LoadFromFile(t *testing.T) {
 			require.NoError(t, err, "Failed to load B-tree from buffer")
 
 			// Verify loaded state
-			assert.Equal(t, 5, len(bt2.records), "Should have 5 records after load")
+			assert.Equal(t, 5, len(bt2.GetRecords()), "Should have 5 records after load")
 			assert.Equal(t, uint64(5), bt2.header.TotalRecords)
 			assert.Equal(t, uint16(5), bt2.header.NumRecordsRoot)
 
@@ -77,7 +77,7 @@ func TestBTreeV2LoadFromFile(t *testing.T) {
 			for i, name := range names {
 				expectedHash := jenkinsHash(name)
 				found := false
-				for _, record := range bt2.records {
+				for _, record := range bt2.GetRecords() {
 					if record.NameHash == expectedHash {
 						found = true
 						break
@@ -96,7 +96,7 @@ func TestBTreeV2LoadFromFile(t *testing.T) {
 			}
 
 			// Verify updated state
-			assert.Equal(t, 8, len(bt2.records), "Should have 8 records after append")
+			assert.Equal(t, 8, len(bt2.GetRecords()), "Should have 8 records after append")
 			assert.Equal(t, uint64(8), bt2.header.TotalRecords)
 			assert.Equal(t, uint16(8), bt2.header.NumRecordsRoot)
 
@@ -118,7 +118,7 @@ func TestBTreeV2LoadFromFile(t *testing.T) {
 				require.NoError(t, err, "Failed to load updated B-tree")
 
 				// Verify all 8 records exist
-				assert.Equal(t, 8, len(bt3.records), "Should have 8 records after final load")
+				assert.Equal(t, 8, len(bt3.GetRecords()), "Should have 8 records after final load")
 				assert.Equal(t, uint64(8), bt3.header.TotalRecords)
 
 				// Verify all names are present
@@ -128,7 +128,7 @@ func TestBTreeV2LoadFromFile(t *testing.T) {
 				for i, name := range allNames {
 					expectedHash := jenkinsHash(name)
 					found := false
-					for _, record := range bt3.records {
+					for _, record := range bt3.GetRecords() {
 						if record.NameHash == expectedHash {
 							found = true
 							break
@@ -138,8 +138,8 @@ func TestBTreeV2LoadFromFile(t *testing.T) {
 				}
 
 				// Verify records are still sorted by hash
-				for i := 0; i < len(bt3.records)-1; i++ {
-					assert.LessOrEqual(t, bt3.records[i].NameHash, bt3.records[i+1].NameHash,
+				for i := 0; i < len(bt3.GetRecords())-1; i++ {
+					assert.LessOrEqual(t, bt3.GetRecords()[i].NameHash, bt3.GetRecords()[i+1].NameHash,
 						"Records should remain sorted after RMW")
 				}
 
@@ -173,7 +173,7 @@ func TestBTreeV2LoadFromFile_EmptyTree(t *testing.T) {
 	require.NoError(t, err)
 
 	// Verify empty state
-	assert.Equal(t, 0, len(bt2.records))
+	assert.Equal(t, 0, len(bt2.GetRecords()))
 	assert.Equal(t, uint64(0), bt2.header.TotalRecords)
 	assert.Equal(t, uint16(0), bt2.header.NumRecordsRoot)
 
@@ -181,7 +181,7 @@ func TestBTreeV2LoadFromFile_EmptyTree(t *testing.T) {
 	err = bt2.InsertRecord("first", 0x1000)
 	require.NoError(t, err)
 
-	assert.Equal(t, 1, len(bt2.records))
+	assert.Equal(t, 1, len(bt2.GetRecords()))
 	assert.Equal(t, uint64(1), bt2.header.TotalRecords)
 }
 
@@ -210,14 +210,14 @@ func TestBTreeV2LoadFromFile_SingleRecord(t *testing.T) {
 	require.NoError(t, err)
 
 	// Verify
-	assert.Equal(t, 1, len(bt2.records))
-	assert.Equal(t, jenkinsHash("only_one"), bt2.records[0].NameHash)
+	assert.Equal(t, 1, len(bt2.GetRecords()))
+	assert.Equal(t, jenkinsHash("only_one"), bt2.GetRecords()[0].NameHash)
 
 	// Append second record
 	err = bt2.InsertRecord("second", 0xAAAA)
 	require.NoError(t, err)
 
-	assert.Equal(t, 2, len(bt2.records))
+	assert.Equal(t, 2, len(bt2.GetRecords()))
 }
 
 // TestBTreeV2LoadFromFile_LargeTree tests RMW with 100+ records.
@@ -249,7 +249,7 @@ func TestBTreeV2LoadFromFile_LargeTree(t *testing.T) {
 	require.NoError(t, err)
 
 	// Verify
-	assert.Equal(t, 100, len(bt2.records))
+	assert.Equal(t, 100, len(bt2.GetRecords()))
 	assert.Equal(t, uint64(100), bt2.header.TotalRecords)
 
 	// Add 10 more
@@ -260,7 +260,7 @@ func TestBTreeV2LoadFromFile_LargeTree(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	assert.Equal(t, 110, len(bt2.records))
+	assert.Equal(t, 110, len(bt2.GetRecords()))
 }
 
 // TestBTreeV2LoadFromFile_HeaderValidation tests header validation during load.
@@ -271,48 +271,56 @@ func TestBTreeV2LoadFromFile_HeaderValidation(t *testing.T) {
 		Endianness: binary.LittleEndian,
 	}
 
-	// Test invalid signature
+	// Test invalid signature. The checksum is recomputed after the damage
+	// so that the signature check itself is reached.
 	t.Run("InvalidSignature", func(t *testing.T) {
-		buf := make([]byte, 100)
+		bt := NewWritableBTreeV2(4096)
+		buf, err := bt.encodeHeader(sb)
+		require.NoError(t, err)
 		copy(buf[0:4], "XXXX") // Wrong signature
+		fixHeaderChecksum(buf)
 
-		bt := NewWritableBTreeV2(4096)
-		err := bt.LoadFromFile(bytes.NewReader(buf), 0, sb)
+		err = NewWritableBTreeV2(4096).LoadFromFile(bytes.NewReader(buf), 0, sb)
 		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid B-tree header signature")
+		assert.Contains(t, err.Error(), "wrong signature")
 	})
 
-	// Test invalid version
+	// Test invalid version (checksum recomputed as above).
 	t.Run("InvalidVersion", func(t *testing.T) {
-		buf := make([]byte, 100)
-		copy(buf[0:4], "BTHD")
-		buf[4] = 99 // Invalid version
-
 		bt := NewWritableBTreeV2(4096)
-		err := bt.LoadFromFile(bytes.NewReader(buf), 0, sb)
+		buf, err := bt.encodeHeader(sb)
+		require.NoError(t, err)
+		buf[4] = 99 // Invalid version
+		fixHeaderChecksum(buf)
+
+		err = NewWritableBTreeV2(4096).LoadFromFile(bytes.NewReader(buf), 0, sb)
 		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "unsupported B-tree version")
+		assert.Contains(t, err.Error(), "unsupported version")
 	})
 
-	// Test non-zero depth (not supported in MVP)
-	t.Run("NonZeroDepth", func(t *testing.T) {
-		// Create valid header but with depth > 0
+	// A header that claims depth 2 with no records at all is corrupt: a
+	// multi-level root is an internal node with at least one record.
+	t.Run("EmptyRootAtDepth", func(t *testing.T) {
 		bt := NewWritableBTreeV2(4096)
-		bt.header.Depth = 2 // Multi-level tree
+		bt.header.Depth = 2
+		bt.header.RootNodeAddr = 1024
+		headerData, err := bt.encodeHeader(sb)
+		require.NoError(t, err)
 
 		writer := &testBTreeWriter{buf: make([]byte, 100000)}
+		require.NoError(t, writer.WriteAtAddress(headerData, 2048))
 
-		// Manually encode header with depth = 2
-		bt.header.RootNodeAddr = 1024
-		headerData, _ := bt.encodeHeader(sb)
-		_ = writer.WriteAtAddress(headerData, 2048)
-
-		// Try to load - should fail
-		bt2 := NewWritableBTreeV2(4096)
-		err := bt2.LoadFromFile(writer, 2048, sb)
+		err = NewWritableBTreeV2(4096).LoadFromFile(writer, 2048, sb)
 		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "single-leaf B-trees")
+		assert.Contains(t, err.Error(), "holds no records")
 	})
+}
+
+// fixHeaderChecksum recomputes the lookup3 checksum at the end of a header
+// image so that a damaged field is what a load rejects.
+func fixHeaderChecksum(buf []byte) {
+	off := len(buf) - 4
+	binary.LittleEndian.PutUint32(buf[off:], core.JenkinsChecksum(buf[:off]))
 }
 
 // TestBTreeV2LoadFromFile_LeafValidation tests leaf validation during load.
@@ -332,15 +340,19 @@ func TestBTreeV2LoadFromFile_LeafValidation(t *testing.T) {
 	headerAddr, err := bt.WriteToFile(writer, allocator, sb)
 	require.NoError(t, err)
 
-	// Corrupt leaf signature
+	// Corrupt leaf signature and recompute its checksum, so the signature
+	// check itself is reached.
 	leafAddr := bt.header.RootNodeAddr
 	copy(writer.buf[leafAddr:leafAddr+4], "XXXX")
+	leafUsed := uint64(6 + linkNameRecordSize + 4)
+	checksumOff := leafAddr + leafUsed - 4
+	binary.LittleEndian.PutUint32(writer.buf[checksumOff:], core.JenkinsChecksum(writer.buf[leafAddr:checksumOff]))
 
 	// Try to load - should fail
 	bt2 := NewWritableBTreeV2(4096)
 	err = bt2.LoadFromFile(writer, headerAddr, sb)
 	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "invalid B-tree leaf signature")
+	assert.Contains(t, err.Error(), "wrong signature")
 }
 
 // TestBTreeV2LoadFromFile_ChecksumValidation tests checksum validation.
@@ -427,8 +439,8 @@ func TestBTreeV2LoadFromFile_RecordSorting(t *testing.T) {
 	}
 
 	// Verify all 7 records are sorted by hash
-	for i := 0; i < len(bt2.records)-1; i++ {
-		assert.LessOrEqual(t, bt2.records[i].NameHash, bt2.records[i+1].NameHash,
+	for i := 0; i < len(bt2.GetRecords())-1; i++ {
+		assert.LessOrEqual(t, bt2.GetRecords()[i].NameHash, bt2.GetRecords()[i+1].NameHash,
 			"Records at positions %d and %d are not sorted", i, i+1)
 	}
 }
@@ -471,7 +483,7 @@ func TestBTreeV2LoadFromFile_HeapIDPreservation(t *testing.T) {
 
 		// Find record
 		found := false
-		for _, record := range bt2.records {
+		for _, record := range bt2.GetRecords() {
 			if record.NameHash == expectedHash {
 				assert.Equal(t, expectedHeapID, record.HeapID,
 					"Heap ID for %s should be preserved", name)
