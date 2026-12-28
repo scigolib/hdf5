@@ -325,30 +325,69 @@ func (bt *WritableBTreeV2) checkDuplicate(target *IndexRecord) error {
 	return nil
 }
 
+// cloneBT2Node returns a structural copy of node: new node values, record
+// slices and child pointers, sharing the record pointers. It is how an
+// insertion mutates a working copy of the tree without touching the
+// committed nodes; a resolved record name cached during the attempt stays on
+// the shared record, which is safe because a name does not change.
+func cloneBT2Node(n *bt2Node) *bt2Node {
+	if n == nil {
+		return nil
+	}
+	c := &bt2Node{
+		depth:     n.depth,
+		addr:      n.addr,
+		addressed: n.addressed,
+		allNrec:   n.allNrec,
+	}
+	if n.records != nil {
+		c.records = slices.Clone(n.records)
+	}
+	if n.children != nil {
+		c.children = make([]*bt2Node, len(n.children))
+		for i, child := range n.children {
+			c.children[i] = cloneBT2Node(child)
+		}
+	}
+	return c
+}
+
 // insertTreeRecord inserts rec into the in-memory node tree, splitting and
 // redistributing nodes as the C library does: the root is split when full
 // (H5B2__split_root), a full child is redistributed (H5B2__redistribute2/3)
 // or split (H5B2__split1) on the way down. A duplicate must be rejected with
 // checkDuplicate before the call.
+//
+// The insertion works on a structural clone of the tree and commits it only
+// when every step succeeded. A comparison can fail with a missing-resolver
+// error only after a redistribution or split (a promoted record whose hash
+// equals the target's), possibly several levels below an already changed
+// ancestor. On any error the root, every node and child pointer, and the
+// header stay exactly as they were; only names resolved on shared records
+// may be cached.
 func (bt *WritableBTreeV2) insertTreeRecord(rec *IndexRecord) error {
 	lay, err := bt.layout(0)
 	if err != nil {
 		return err
 	}
-	if bt.root == nil {
-		bt.root = &bt2Node{depth: 0}
+	root := bt.root
+	if root == nil {
+		root = &bt2Node{depth: 0}
+	} else {
+		root = cloneBT2Node(root)
 	}
-	if err := lay.ensureDepth(int(bt.root.depth)); err != nil {
+	if err := lay.ensureDepth(int(root.depth)); err != nil {
 		return err
 	}
-	if uint64(len(bt.root.records)) == lay.info[bt.root.depth].splitNrec {
-		if err := bt.splitRoot(lay); err != nil {
+	if uint64(len(root.records)) == lay.info[root.depth].splitNrec {
+		if root, err = bt.splitRoot(lay, root); err != nil {
 			return err
 		}
 	}
-	if err := bt.insertIntoNode(lay, bt.root, rec); err != nil {
+	if err := bt.insertIntoNode(lay, root, rec); err != nil {
 		return err
 	}
+	bt.root = root
 	bt.syncHeaderFromRoot()
 	return nil
 }
@@ -433,31 +472,28 @@ func (bt *WritableBTreeV2) rebalanceFullChild(lay *bt2Layout, node *bt2Node, chi
 	}
 }
 
-// splitRoot replaces the root by a new internal root one level higher whose
-// first child is the old root, then splits the old root (H5B2__split_root,
-// H5B2int.c:331-397).
-func (bt *WritableBTreeV2) splitRoot(lay *bt2Layout) error {
-	oldRoot := bt.root
+// splitRoot returns a new internal root one level higher whose first child is
+// oldRoot and splits the old root (H5B2__split_root, H5B2int.c:331-397). It
+// does not change bt.root or the header: the caller commits the returned
+// root after the whole insertion succeeds.
+func (bt *WritableBTreeV2) splitRoot(lay *bt2Layout, oldRoot *bt2Node) (*bt2Node, error) {
 	newDepth := int(oldRoot.depth) + 1
 	if err := lay.ensureDepth(newDepth); err != nil {
-		return err
+		return nil, err
 	}
 	oldInfo := lay.info[oldRoot.depth]
 	if oldInfo.splitNrec < 3 {
-		return fmt.Errorf("%w: a node of %d bytes holds %d records, too few to split",
+		return nil, fmt.Errorf("%w: a node of %d bytes holds %d records, too few to split",
 			ErrInvalidNodeSize, lay.nodeSize, oldInfo.maxNrec)
 	}
 	newRoot := &bt2Node{
 		depth:    uint16(newDepth), //nolint:gosec // G115: ensureDepth bounds the depth
 		children: []*bt2Node{oldRoot},
 	}
-	bt.root = newRoot
 	if err := bt.splitChild(lay, newRoot, 0); err != nil {
-		bt.root = oldRoot
-		return err
+		return nil, err
 	}
-	bt.header.Depth = newRoot.depth
-	return nil
+	return newRoot, nil
 }
 
 // splitChild splits the child at idx of parent into two nodes and promotes
