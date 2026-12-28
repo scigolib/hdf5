@@ -260,7 +260,7 @@ func TestFractalHeapAdoptLegacyMigrates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := heap.WriteAt(buf, sb); err != nil {
+	if err := heap.WriteAt(buf, &mockAllocator{nextAddr: 1 << 20}, sb); err != nil {
 		t.Fatal(err)
 	}
 
@@ -331,7 +331,7 @@ func TestFractalHeapAdoptCHeapAppendsAfterLiveObjects(t *testing.T) {
 	if got := managedIDOffset(id3, loaded.Header.HeapOffsetSize); got != last {
 		t.Errorf("new object at offset %d, want %d (after the last live object)", got, last)
 	}
-	if err := loaded.WriteAt(buf, sb); err != nil {
+	if err := loaded.WriteAt(buf, &mockAllocator{nextAddr: 1 << 20}, sb); err != nil {
 		t.Fatal(err)
 	}
 	rh, err := core.OpenFractalHeap(buf, sb, headerAddr)

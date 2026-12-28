@@ -123,6 +123,32 @@ type WritableFractalHeap struct {
 	// src is the heap LoadFromFile opened with the core reader, through
 	// which AdoptObjects reads and checks the live objects; nil otherwise.
 	src *core.FractalHeap
+
+	// table is the doubling table derived from Header and sizeofAddr.
+	table *fractalHeapTable
+	// directByOff maps the heap offset of every allocated direct block to
+	// the block, root direct block included.
+	directByOff map[uint64]*WritableDirectBlock
+	// fsMeta is the free-space manager loaded with the heap, nil when the
+	// heap has none; free-space state for a loaded C heap is rewritten from
+	// the live objects' free extents on WriteAt.
+	fsMeta *heapFreeSpace
+	// liveBytes is the sum of the lengths of the live managed objects, as
+	// AdoptObjects (or the new heap's inserts) account them.
+	liveBytes uint64
+	// obsolete lists loaded blocks replaced by a larger root indirect block
+	// or by a new free-space section image; they are freed after a successful
+	// write when the allocator supports Free.
+	obsolete []heapObsoleteBlock
+	// rowSections are the first-row free-space sections of unallocated block
+	// slots behind the block iterator, loaded from the file or recorded when
+	// an insert skips block slots. They are written with the single sections
+	// of the direct blocks' free extents (H5HF__hdr_skip_blocks).
+	rowSections []heapFreeSection
+
+	// change is the snapshot of an open in-memory change (BeginChange), nil
+	// outside one; touchBlock and touchIndirect capture state into it.
+	change *heapChange
 }
 
 // WritableHeapHeader represents a fractal heap header for writing.
@@ -177,9 +203,17 @@ type WritableDirectBlock struct {
 	HeapHeaderAddress uint64
 	BlockOffset       uint64 // Offset within heap (0 for first block)
 	Size              uint64 // Total block size
-	Objects           []byte // Raw object data
-	FreeOffset        uint64 // Offset of next free space
+	Objects           []byte // Full block image (prefix + objects + free tail)
+	FreeOffset        uint64 // End of the last object appended by this writer
 	ChecksumEnabled   bool   // Whether to add checksum
+
+	// addr is the block's file address; 0 until a new block is allocated.
+	addr uint64
+	// loaded marks a block read from the file; its address is fixed.
+	loaded bool
+	// free holds the free extents of the block in block-local offsets,
+	// sorted and non-overlapping; set for new heaps and by AdoptObjects.
+	free []heapExtent
 }
 
 // NewWritableFractalHeap creates a fractal heap for writing with one direct
@@ -223,7 +257,7 @@ func NewLinkFractalHeap() *WritableFractalHeap {
 // allocated space the block size, and the block's free space after its
 // prefix. validateHeapParams checks the result before the heap is written.
 func newFractalHeap(blockSize uint64, maxIndex, idLen uint16) *WritableFractalHeap {
-	maxMan := uint32(DefaultMaxManagedObjectSize)
+	maxMan := uint32(min(uint64(DefaultMaxManagedObjectSize), blockSize))
 	header := &WritableHeapHeader{
 		Version:         0,
 		HeapIDLength:    idLen,
@@ -256,18 +290,17 @@ func newFractalHeap(blockSize uint64, maxIndex, idLen uint16) *WritableFractalHe
 	}
 
 	fh := &WritableFractalHeap{
-		Header: header,
-		DirectBlock: &WritableDirectBlock{
-			Version:         0,
-			BlockOffset:     0,
-			Size:            blockSize,
-			ChecksumEnabled: true,
-		},
+		Header:             header,
+		DirectBlock:        &WritableDirectBlock{Version: 0, BlockOffset: 0, Size: blockSize, ChecksumEnabled: true},
 		RootIndirectBlock:  nil,
 		MaxDirectBlockSize: blockSize,
 		DirectBlocks:       make(map[uint64]*WritableDirectBlock),
+		directByOff:        make(map[uint64]*WritableDirectBlock),
 		sizeofAddr:         8,
 		adopted:            true,
+	}
+	if t, err := buildFractalHeapTable(header, fh.sizeofAddr); err == nil {
+		fh.table = t
 	}
 	fh.resetDirectBlock()
 	return fh
@@ -310,11 +343,36 @@ func (fh *WritableFractalHeap) directBlockOverhead() uint64 {
 // prefix (filled in when written) and the free space starts after it, as
 // H5HF__man_dblock_create leaves a new block (H5HFdblock.c:136-173).
 func (fh *WritableFractalHeap) resetDirectBlock() {
-	ovh := fh.directBlockOverhead()
-	fh.DirectBlock.Objects = make([]byte, ovh, fh.DirectBlock.Size)
-	fh.DirectBlock.FreeOffset = ovh
-	fh.Header.FreeSpace = fh.DirectBlock.Size - ovh
+	t := fh.table
+	if t == nil {
+		var err error
+		if t, err = fh.ensureTable(); err != nil {
+			return
+		}
+	}
+	blk := fh.DirectBlock
+	blk.BlockOffset = 0
+	blk.Version = 0
+	blk.ChecksumEnabled = t.checksumBlocks
+	blk.Objects = make([]byte, blk.Size)
+	blk.FreeOffset = t.overhead
+	blk.loaded = false
+	blk.addr = 0
+	if blk.Size > t.overhead {
+		blk.free = []heapExtent{{start: t.overhead, length: blk.Size - t.overhead}}
+	} else {
+		blk.free = nil
+	}
+	fh.directByOff[0] = blk
+	fh.DirectBlocks = make(map[uint64]*WritableDirectBlock)
+	fh.liveBytes = 0
+	fh.Header.FreeSpace = blk.Size - min(t.overhead, blk.Size)
 	fh.Header.NumManagedObjects = 0
+	fh.Header.ManagedSpaceSize = blk.Size
+	fh.Header.AllocatedManagedSpace = blk.Size
+	fh.Header.ManagedSpaceOffset = 0
+	fh.Header.CurrentNumRows = 0
+	fh.RootIndirectBlock = nil
 }
 
 // SetAddressSize sets the file address size (the superblock's OffsetSize)
@@ -330,6 +388,11 @@ func (fh *WritableFractalHeap) SetAddressSize(sizeofAddr uint8) error {
 			fh.sizeofAddr, sizeofAddr)
 	}
 	fh.sizeofAddr = sizeofAddr
+	t, err := buildFractalHeapTable(fh.Header, sizeofAddr)
+	if err != nil {
+		return err
+	}
+	fh.table = t
 	fh.resetDirectBlock()
 	return nil
 }
@@ -367,97 +430,20 @@ func (fh *WritableFractalHeap) validateHeapParams(sb *core.Superblock) error {
 	return nil
 }
 
-// transitionToIndirectRoot transitions the heap from direct block root to indirect block root.
-//
-// This is called when the single direct block becomes full and we need to add more blocks.
-// The process:
-// 1. Create a root indirect block (1 row initially, will grow)
-// 2. Move existing direct block to first child position
-// 3. Update heap header to point to indirect block as root
-// 4. Prepare for allocating additional child blocks
-//
-// Reference: H5HFiblock.c - H5HF__man_iblock_create().
-//
-// MVP Limitation: Single-level indirect only (max_direct_rows = nrows).
-func (fh *WritableFractalHeap) transitionToIndirectRoot() error {
-	if fh.RootIndirectBlock != nil {
-		return fmt.Errorf("heap already has indirect root")
-	}
-
-	if fh.DirectBlock == nil {
-		return fmt.Errorf("no direct block to transition")
-	}
-
-	// Calculate indirect block parameters
-	// Start with 1 row (holds 2 direct blocks with table width=2)
-	numRows := uint16(1)
-	maxDirectRows := numRows // All rows are direct blocks (MVP: no multiply-indirect)
-
-	// Create root indirect block
-	// Block offset = 0 (root starts at beginning of heap address space)
-	indirectBlock := NewWritableIndirectBlock(
-		0, // Heap header address will be set during write
-		0, // Block offset = 0 for root
-		numRows,
-		fh.Header.TableWidth,
-		maxDirectRows,
-	)
-
-	// Move existing direct block to first child position (row 0, col 0)
-	// The existing block already has offset 0, which is correct
-	entryIndex := indirectBlock.CalculateEntryIndex(0, 0)
-	// Address will be set when blocks are written to file
-	if err := indirectBlock.SetChildAddress(entryIndex, 0); err != nil {
-		return fmt.Errorf("failed to set first child address: %w", err)
-	}
-
-	// Add existing direct block to DirectBlocks map (key = block offset)
-	fh.DirectBlocks[fh.DirectBlock.BlockOffset] = fh.DirectBlock
-
-	// Update heap structure
-	fh.RootIndirectBlock = indirectBlock
-
-	// Clear DirectBlock pointer (it's now in DirectBlocks map)
-	// Keep reference until write, then nil it
-	// fh.DirectBlock = nil  // Don't nil yet - needed for backward compat
-
-	// Update heap header
-	fh.Header.CurrentNumRows = numRows
-
-	return nil
-}
-
-// needsTransition checks if heap should transition from direct to indirect root.
-//
-// Transition is needed when:
-// - Currently using direct block root (no indirect block yet)
-// - Direct block is full or nearly full
-// - New object doesn't fit in remaining space.
-func (fh *WritableFractalHeap) needsTransition(objectSize uint64) bool {
-	// Already using indirect block
-	if fh.RootIndirectBlock != nil {
-		return false
-	}
-
-	// Check if object fits in current direct block
-	if fh.DirectBlock.FreeOffset+objectSize <= fh.DirectBlock.Size {
-		return false // Still fits
-	}
-
-	// Object doesn't fit - need transition
-	return true
-}
-
 // InsertObject inserts a variable-length object into the fractal heap.
 //
-// This method handles both direct block root (small heaps) and indirect block root (large heaps).
-// When the heap grows beyond a single direct block, it automatically transitions to indirect structure.
+// The object takes the lowest-offset free extent that can hold it across the
+// allocated direct blocks; when none is large enough a new direct block is
+// attached following the doubling table of the C library (root direct block
+// to root indirect block transition, root growth, block size selection).
+// The new heap ID counts the heap offset from the start of its direct block
+// (H5HF_MAN_ID_ENCODE, H5HFpkg.h:150-160).
 //
 // Parameters:
 // - data: object data (e.g., link name as []byte)
 //
 // Returns:
-// - []byte: heap ID (8-byte ID for managed objects)
+// - []byte: heap ID (8-byte ID for attributes, 7 for links)
 // - error: if heap full or data too large
 //
 // Reference: H5HF.c - H5HF_insert().
@@ -470,176 +456,100 @@ func (fh *WritableFractalHeap) InsertObject(data []byte) ([]byte, error) {
 	}
 
 	dataSize := uint64(len(data))
-
-	// Check if object fits in managed object size
 	if dataSize > uint64(fh.Header.MaxManagedObjectSize) {
-		return nil, fmt.Errorf("%w: object size %d exceeds max %d",
-			ErrObjectTooLarge, dataSize, fh.Header.MaxManagedObjectSize)
+		// The C library would store the object as a huge object; this heap
+		// engine manages direct-block objects only (TASK-134).
+		return nil, fmt.Errorf("%w: object size %d exceeds max %d: %w",
+			ErrObjectTooLarge, dataSize, fh.Header.MaxManagedObjectSize, utils.ErrNotSupported)
+	}
+	t, err := fh.ensureTable()
+	if err != nil {
+		return nil, err
+	}
+	if err := fh.refreshHeaderStats(); err != nil {
+		return nil, err
 	}
 
-	// Check if transition to indirect root is needed
-	if fh.needsTransition(dataSize) {
-		if err := fh.transitionToIndirectRoot(); err != nil {
-			return nil, fmt.Errorf("failed to transition to indirect root: %w", err)
-		}
+	// H5HF__man_insert (H5HFman.c:113-178): the best-fit free-space section
+	// first — a hole in an allocated direct block or a first-row section of
+	// unallocated slots — then the forward block iterator.
+	blk, start, err := fh.allocateManaged(t, dataSize)
+	if err != nil {
+		return nil, err
 	}
-
-	// Route to appropriate insertion method
-	if fh.RootIndirectBlock != nil {
-		// Indirect root path (large heaps with multiple blocks)
-		return fh.insertViaIndirect(data)
+	end, err := utils.SafeAdd(start, dataSize)
+	if err != nil || end > uint64(len(blk.Objects)) {
+		return nil, fmt.Errorf("%w: object [%d, %d) is outside the %d-byte direct block at heap offset %d",
+			utils.ErrCorrupt, start, end, blk.Size, blk.BlockOffset)
 	}
-
-	// Direct root path (small heaps with single block)
-	return fh.insertViaDirect(data)
-}
-
-// insertViaDirect inserts object into direct block root (small heaps).
-//
-// This is the original insertion logic for single-block heaps.
-//
-// Reference: H5HF.c - H5HF__man_insert().
-func (fh *WritableFractalHeap) insertViaDirect(data []byte) ([]byte, error) {
-	dataSize := uint64(len(data))
-
-	// Check if enough space in direct block
-	if fh.DirectBlock.FreeOffset+dataSize > fh.DirectBlock.Size {
-		return nil, fmt.Errorf("%w: need %d bytes, have %d free",
-			ErrHeapFull, dataSize, fh.DirectBlock.Size-fh.DirectBlock.FreeOffset)
+	copy(blk.Objects[start:end], data)
+	if blk.FreeOffset < end {
+		blk.FreeOffset = end
 	}
-
-	// The free space starts at FreeOffset, an offset from the start of the
-	// block (prefix included), which is the object's heap offset in the root
-	// block (block offset 0; H5HFman.c:386-399).
-	objectOffset := fh.DirectBlock.FreeOffset
-
-	// Objects is the block image up to its used end (a loaded heap holds the
-	// whole block); extend it for a new heap.
-	//nolint:gosec // G115: safe conversion, offset checked against block size above
-	neededLen := int(objectOffset + dataSize)
-	if neededLen > len(fh.DirectBlock.Objects) {
-		fh.DirectBlock.Objects = append(fh.DirectBlock.Objects, make([]byte, neededLen-len(fh.DirectBlock.Objects))...)
-	}
-	copy(fh.DirectBlock.Objects[objectOffset:], data)
-
-	// The C iterator offset (man_iter_off) tracks blocks, not objects: a
-	// root direct block leaves it 0 (H5HFdblock.c:347-366), so only the free
-	// position moves.
-	fh.DirectBlock.FreeOffset += dataSize
-
-	// Update statistics
+	fh.liveBytes += dataSize
 	fh.Header.NumManagedObjects++
-	fh.Header.FreeSpace -= dataSize
+	if err := fh.refreshHeaderStats(); err != nil {
+		return nil, err
+	}
 
-	// Create heap ID for managed object
-	// Format: [flags | offset | length]
-	heapID := fh.encodeHeapID(objectOffset, dataSize)
-
-	return heapID, nil
+	globalOffset, err := utils.SafeAdd(blk.BlockOffset, start)
+	if err != nil {
+		return nil, fmt.Errorf("fractal heap object offset: %w", err)
+	}
+	return fh.encodeHeapID(globalOffset, dataSize), nil
 }
 
-// insertViaIndirect inserts object into indirect block structure (large heaps).
-//
-// This method navigates the doubling table to find an appropriate block,
-// allocates new child blocks as needed, and inserts the object.
-//
-// MVP Implementation:
-// - Single-level indirect blocks only
-// - Simple allocation strategy (fill first block, then second, etc.)
-// - No block splitting or compaction
-//
-// Reference: H5HFiblock.c - H5HF__man_iblock_alloc_row().
-func (fh *WritableFractalHeap) insertViaIndirect(data []byte) ([]byte, error) {
-	dataSize := uint64(len(data))
-
-	// Find a block with enough free space
-	// MVP: Simple linear search through child blocks
-	var targetBlock *WritableDirectBlock
-	var targetOffset uint64
-
-	// Try each existing child block
-	for offset, block := range fh.DirectBlocks {
-		if block.FreeOffset+dataSize <= block.Size {
-			targetBlock = block
-			targetOffset = offset
-			break
-		}
+// allocateManaged reserves the space for a managed object of dataSize bytes
+// and returns its direct block and block-local start offset: the best-fit
+// free-space section (a single section in an allocated block or a first-row
+// section of unallocated slots), else a new direct block from the block
+// iterator. The caller records the object bytes.
+func (fh *WritableFractalHeap) allocateManaged(t *fractalHeapTable, dataSize uint64) (*WritableDirectBlock, uint64, error) {
+	singleBlk, singleExt, hasSingle := fh.bestSingleSection(dataSize)
+	rowIdx, rowCap, rowOff, hasRow := fh.bestRowSection(t, dataSize)
+	useRow := hasRow && (!hasSingle || rowCap < singleExt.length ||
+		(rowCap == singleExt.length && rowOff < singleBlk.BlockOffset+singleExt.start))
+	if useRow {
+		return fh.allocateInRowBlock(t, rowIdx, dataSize)
 	}
-
-	// If no block found, allocate a new child block
-	if targetBlock == nil {
-		// Calculate next block offset
-		// MVP: Use ManagedSpaceOffset (grows with heap)
-		nextBlockOffset := fh.Header.ManagedSpaceSize
-
-		// Create new child direct block; as the root block, its image starts
-		// with the prefix and its objects follow it.
-		ovh := fh.directBlockOverhead()
-		newBlock := &WritableDirectBlock{
-			Version:           0,
-			HeapHeaderAddress: 0, // Will be set during write
-			BlockOffset:       nextBlockOffset,
-			Size:              fh.MaxDirectBlockSize, // Use max block size
-			Objects:           make([]byte, ovh, fh.MaxDirectBlockSize),
-			FreeOffset:        ovh,
-			ChecksumEnabled:   fh.DirectBlock.ChecksumEnabled,
+	if hasSingle {
+		fh.touchBlock(singleBlk)
+		if !takeExactExtent(singleBlk, singleExt.start, dataSize) {
+			return nil, 0, fmt.Errorf("%w: direct block at heap offset %d lost its %d-byte free extent at %d",
+				utils.ErrCorrupt, singleBlk.BlockOffset, dataSize, singleExt.start)
 		}
-
-		// Add to DirectBlocks map
-		fh.DirectBlocks[nextBlockOffset] = newBlock
-
-		// Update heap statistics
-		fh.Header.ManagedSpaceSize += fh.MaxDirectBlockSize
-		fh.Header.AllocatedManagedSpace += fh.MaxDirectBlockSize
-		fh.Header.FreeSpace += fh.MaxDirectBlockSize - ovh
-
-		// Find entry in indirect block for this new child
-		// MVP: Simple append to next available entry
-		numExistingBlocks := len(fh.DirectBlocks) - 1 // -1 because we just added one
-		if numExistingBlocks >= len(fh.RootIndirectBlock.ChildAddresses) {
-			// Need to grow indirect block (add more rows)
-			// MVP: For now, return error (will implement growth in future)
-			return nil, fmt.Errorf("%w: indirect block full (need to grow)", ErrHeapFull)
-		}
-
-		// Set child address in indirect block (address will be set during write)
-		if err := fh.RootIndirectBlock.SetChildAddress(numExistingBlocks, 0); err != nil {
-			return nil, fmt.Errorf("failed to set child address: %w", err)
-		}
-
-		targetBlock = newBlock
-		targetOffset = nextBlockOffset
+		return singleBlk, singleExt.start, nil
 	}
-
-	// Insert object into target block
-	objectOffset := targetBlock.FreeOffset
-
-	// Write object at free offset position
-	//nolint:gosec // G115: safe conversion, offset checked against block size above
-	neededLen := int(objectOffset + dataSize)
-	if neededLen > len(targetBlock.Objects) {
-		// Extend slice if needed
-		targetBlock.Objects = append(targetBlock.Objects, make([]byte, neededLen-len(targetBlock.Objects))...)
+	blk, err := fh.allocateNewDirectBlock(dataSize)
+	if err != nil {
+		return nil, 0, err
 	}
-	copy(targetBlock.Objects[objectOffset:], data)
-
-	// Update block offsets
-	targetBlock.FreeOffset += dataSize
-
-	// Update heap statistics
-	fh.Header.NumManagedObjects++
-	fh.Header.FreeSpace -= dataSize
-
-	// Create heap ID
-	// Offset is: block offset + object offset within block
-	globalOffset := targetOffset + objectOffset
-	heapID := fh.encodeHeapID(globalOffset, dataSize)
-
-	return heapID, nil
+	fh.touchBlock(blk)
+	start, taken := takeFreeExtent(blk, dataSize)
+	if !taken {
+		return nil, 0, fmt.Errorf("%w: new direct block at heap offset %d has no %d-byte free extent",
+			ErrHeapFull, blk.BlockOffset, dataSize)
+	}
+	return blk, start, nil
 }
 
-// encodeHeapID creates a heap ID for a managed object.
-//
+// allocateInRowBlock allocates a new direct block from the first-row section
+// rowIdx and takes the object's extent at the start of its free space.
+func (fh *WritableFractalHeap) allocateInRowBlock(t *fractalHeapTable, rowIdx int,
+	dataSize uint64) (*WritableDirectBlock, uint64, error) {
+	blk, err := fh.allocateFromRowSection(t, rowIdx)
+	if err != nil {
+		return nil, 0, err
+	}
+	fh.touchBlock(blk)
+	start, taken := takeFreeExtent(blk, dataSize)
+	if !taken {
+		return nil, 0, fmt.Errorf("%w: new direct block at heap offset %d has no %d-byte free extent",
+			ErrHeapFull, blk.BlockOffset, dataSize)
+	}
+	return blk, start, nil
+}
+
 // Format:
 // - Byte 0: Flags (version and type)
 // - Bytes 1-N: Variable-length encoded offset
@@ -676,100 +586,194 @@ func (fh *WritableFractalHeap) encodeHeapID(offset, length uint64) []byte {
 //
 //	H5HFdblock.c - H5HF__dblock_serialize()
 func (fh *WritableFractalHeap) WriteToFile(writer Writer, allocator Allocator, sb *core.Superblock) (uint64, error) {
+	if writer == nil || allocator == nil || sb == nil {
+		return 0, errors.New("writer, allocator, or superblock is nil")
+	}
 	if err := fh.checkWritable(sb); err != nil {
 		return 0, err
 	}
+	if err := fh.refreshHeaderStats(); err != nil {
+		return 0, err
+	}
 
-	// 1. Allocate addresses first (but don't write yet)
-	// Calculate sizes
+	if fh.RootIndirectBlock == nil && fh.DirectBlock != nil {
+		return fh.writeRootDirect(writer, allocator, sb)
+	}
+	plan, headerAddr, err := fh.prepareWrite(allocator, sb, true)
+	if err != nil {
+		return 0, err
+	}
+	if err := plan.Write(writer); err != nil {
+		return 0, err
+	}
+	return headerAddr, nil
+}
+
+// writeRootDirect writes a heap whose root is one direct block, preserving
+// the allocation order and bytes of the single-block path.
+func (fh *WritableFractalHeap) writeRootDirect(writer Writer, allocator Allocator, sb *core.Superblock) (uint64, error) {
 	headerSize := 22 + 12*int(sb.LengthSize) + 3*int(sb.OffsetSize) + 4 // +4 for checksum
-
-	// Direct block is allocated at FULL block size, not just used portion
-	// This matches HDF5 C library behavior
 	directBlockSize := fh.DirectBlock.Size
 
-	// Allocate both addresses
 	headerAddr, err := allocator.Allocate(uint64(headerSize))
 	if err != nil {
 		return 0, fmt.Errorf("failed to allocate heap header: %w", err)
 	}
-
 	directBlockAddr, err := allocator.Allocate(directBlockSize)
 	if err != nil {
 		return 0, fmt.Errorf("failed to allocate direct block: %w", err)
 	}
-
-	// 2. Update cross-references
 	fh.Header.RootBlockAddress = directBlockAddr
 	fh.DirectBlock.HeapHeaderAddress = headerAddr
-
-	// 3. Write both with correct cross-references
-	err = fh.writeHeaderAt(writer, headerAddr, sb)
-	if err != nil {
+	fh.DirectBlock.addr = directBlockAddr
+	if err := fh.writeHeaderAt(writer, headerAddr, sb); err != nil {
 		return 0, fmt.Errorf("failed to write heap header: %w", err)
 	}
-
-	err = fh.writeDirectBlockAt(writer, directBlockAddr, sb)
-	if err != nil {
+	if err := fh.writeDirectBlockAt(writer, directBlockAddr, sb); err != nil {
 		return 0, fmt.Errorf("failed to write direct block: %w", err)
 	}
-
 	return headerAddr, nil
 }
 
-// WriteAt writes fractal heap in-place at previously loaded addresses.
-//
-// This method is used for Read-Modify-Write (RMW) scenarios:
-// - Heap was loaded via LoadFromFile()
-// - New objects were inserted
-// - Write back to same addresses
+// PrepareWrite validates the heap, allocates every block and free-space
+// metadata block it needs and encodes every image without writing a byte.
+// The returned plan writes the images in dependency order (direct blocks,
+// free-space sections, free-space header, indirect blocks children first,
+// heap header last). A failure anywhere in preparing leaves the heap and,
+// through the allocator's Free, the allocated space as they were.
+func (fh *WritableFractalHeap) PrepareWrite(allocator Allocator, sb *core.Superblock) (*HeapWritePlan, error) {
+	if allocator == nil || sb == nil {
+		return nil, errors.New("allocator or superblock is nil")
+	}
+	if fh.loadedHeaderAddress == 0 {
+		return nil, errors.New("cannot use PrepareWrite: heap not loaded from file (use WriteToFile for new heaps)")
+	}
+	if !fh.adopted {
+		return nil, errors.New("fractal heap loaded from file: AdoptObjects must name its live objects before a write")
+	}
+	plan, _, err := fh.prepareWrite(allocator, sb, false)
+	return plan, err
+}
+
+// prepareWrite builds a HeapWritePlan for a fresh heap (fresh, allocating
+// the heap header too) or for the in-place rewrite of a loaded heap. Every
+// mutation of the heap during preparation is rolled back when a later
+// allocation or an encoding step fails, and every block planned is released.
+func (fh *WritableFractalHeap) prepareWrite(allocator Allocator, sb *core.Superblock, fresh bool) (
+	plan *HeapWritePlan, headerAddr uint64, err error) {
+	commit, rollback := fh.planSnapshot()
+	pa := &planAllocator{Allocator: allocator}
+	defer func() {
+		if err != nil {
+			rollback()
+			pa.release()
+		}
+	}()
+	if err := fh.checkWritable(sb); err != nil {
+		return nil, 0, err
+	}
+	if err := fh.refreshHeaderStats(); err != nil {
+		return nil, 0, err
+	}
+	t, err := fh.ensureTable()
+	if err != nil {
+		return nil, 0, err
+	}
+	if fresh {
+		headerSize := 22 + 12*int(sb.LengthSize) + 3*int(sb.OffsetSize) + 4 // +4 for checksum
+		headerAddr, err = pa.alloc(uint64(headerSize))
+		if err != nil {
+			return nil, 0, fmt.Errorf("failed to allocate heap header: %w", err)
+		}
+	} else {
+		headerAddr = fh.loadedHeaderAddress
+	}
+	directs, indirects, err := fh.assignBlockAddresses(pa, t, headerAddr, fresh)
+	if err != nil {
+		return nil, 0, err
+	}
+	op, err := fh.planFreeSpace(pa, sb, t, fresh)
+	if err != nil {
+		return nil, 0, err
+	}
+	directImgs, err := fh.encodeDirectImages(sb, directs)
+	if err != nil {
+		return nil, 0, err
+	}
+	var fsImgs []encodedHeapBlock
+	if op.present {
+		fsImgs = append(fsImgs,
+			encodedHeapBlock{addr: op.sectAddr, data: op.sect, what: "free-space sections"},
+			encodedHeapBlock{addr: op.headerAddr, data: op.header, what: "free-space manager header"})
+	}
+	indirectImgs, err := fh.encodeIndirectImages(sb, t, indirects)
+	if err != nil {
+		return nil, 0, err
+	}
+	images := make([]encodedHeapBlock, 0, len(directImgs)+len(fsImgs)+len(indirectImgs)+1)
+	images = append(images, directImgs...)
+	images = append(images, fsImgs...)
+	images = append(images, indirectImgs...)
+	images = append(images, encodedHeapBlock{addr: headerAddr, data: fh.encodeHeader(sb), what: "heap header"})
+	obsolete := append(slices.Clone(fh.obsolete), op.obsolete...)
+	fh.obsolete = nil
+	return &HeapWritePlan{
+		images: images, obsolete: obsolete, allocator: allocator,
+		commit: commit, rollback: rollback, release: pa.release,
+	}, headerAddr, nil
+}
+
+// planSnapshot snapshots the heap for a write plan unless an outer change
+// already holds a snapshot; the plan commits it on success and rolls it
+// back on failure.
+func (fh *WritableFractalHeap) planSnapshot() (commit, rollback func()) {
+	if fh.change != nil {
+		return func() {}, func() {}
+	}
+	fh.BeginChange()
+	ch := fh.change
+	return func() {
+			if fh.change == ch {
+				fh.change = nil
+			}
+		}, func() {
+			if fh.change == ch {
+				fh.RollbackChange()
+			}
+		}
+}
+
+// WriteAt writes the fractal heap in place at the addresses it was loaded
+// from: PrepareWrite allocates and encodes everything first, then the plan
+// writes the direct blocks, the free-space manager and the indirect blocks
+// and the heap header last, so an early failure never publishes a header
+// pointing at unwritten blocks.
 //
 // Parameters:
 //   - writer: File writer (must implement Writer interface)
+//   - allocator: Allocator for blocks and free-space metadata created since
+//     the load
 //   - sb: Superblock for field sizes
 //
 // Returns:
 //   - error: if write fails or heap was not loaded from file
 //
 // Reference: Same as WriteToFile, but uses stored addresses.
-func (fh *WritableFractalHeap) WriteAt(writer Writer, sb *core.Superblock) error {
-	// Verify this heap was loaded from file
-	if fh.loadedHeaderAddress == 0 {
-		return errors.New("cannot use WriteAt: heap not loaded from file (use WriteToFile for new heaps)")
+func (fh *WritableFractalHeap) WriteAt(writer Writer, allocator Allocator, sb *core.Superblock) error {
+	if writer == nil || allocator == nil || sb == nil {
+		return errors.New("writer, allocator, or superblock is nil")
 	}
-	if !fh.adopted {
-		return errors.New("fractal heap loaded from file: AdoptObjects must name its live objects before a write")
-	}
-	if err := fh.checkWritable(sb); err != nil {
+	plan, err := fh.PrepareWrite(allocator, sb)
+	if err != nil {
 		return err
 	}
-
-	// Update cross-references (in case they were cleared)
-	fh.Header.RootBlockAddress = fh.loadedDirectBlockAddress
-	fh.DirectBlock.HeapHeaderAddress = fh.loadedHeaderAddress
-
-	// Write header at loaded address
-	err := fh.writeHeaderAt(writer, fh.loadedHeaderAddress, sb)
-	if err != nil {
-		return fmt.Errorf("failed to write heap header at 0x%X: %w", fh.loadedHeaderAddress, err)
-	}
-
-	// Write direct block at loaded address
-	err = fh.writeDirectBlockAt(writer, fh.loadedDirectBlockAddress, sb)
-	if err != nil {
-		return fmt.Errorf("failed to write direct block at 0x%X: %w", fh.loadedDirectBlockAddress, err)
-	}
-
-	return nil
+	return plan.Write(writer)
 }
 
-// checkWritable refuses what WriteToFile and WriteAt cannot serialize as the
-// C library would read it: an indirect root (only the root direct block is
-// written; the child blocks of the in-memory doubling table do not follow
-// H5HFdblock.c's offsets) and parameters H5HF__hdr_create rejects.
+// checkWritable refuses parameters H5HF__hdr_create rejects.
 func (fh *WritableFractalHeap) checkWritable(sb *core.Superblock) error {
-	if fh.RootIndirectBlock != nil {
-		return fmt.Errorf("%w: writing a fractal heap whose root is an indirect block", utils.ErrNotSupported)
+	if sb == nil {
+		return errors.New("superblock is nil")
 	}
 	return fh.validateHeapParams(sb)
 }
@@ -778,6 +782,11 @@ func (fh *WritableFractalHeap) checkWritable(sb *core.Superblock) error {
 //
 // Reference: H5HFcache.c - H5HF__cache_hdr_serialize().
 func (fh *WritableFractalHeap) writeHeaderAt(writer Writer, addr uint64, sb *core.Superblock) error {
+	return writer.WriteAtAddress(fh.encodeHeader(sb), addr)
+}
+
+// encodeHeader builds the heap header image (H5HF__cache_hdr_serialize).
+func (fh *WritableFractalHeap) encodeHeader(sb *core.Superblock) []byte {
 	// Calculate header size
 	// Fixed: 4 (sig) + 1 (ver) + 2 (heap ID len) + 2 (filter len) + 1 (flags) + 4 (max obj size) = 14
 	// Variable huge: lengthSize + offsetSize (next ID + btree addr)
@@ -887,12 +896,11 @@ func (fh *WritableFractalHeap) writeHeaderAt(writer Writer, addr uint64, sb *cor
 	binary.LittleEndian.PutUint16(buf[offset:], fh.Header.CurrentNumRows)
 	offset += 2
 
-	// Checksum (CRC32 of header without checksum field)
+	// Checksum (lookup3 of header without checksum field)
 	checksum := core.JenkinsChecksum(buf[:offset])
 	binary.LittleEndian.PutUint32(buf[offset:], checksum)
 
-	// Write to file at pre-allocated address
-	return writer.WriteAtAddress(buf, addr)
+	return buf
 }
 
 // writeDirectBlockAt serializes and writes direct block at the given address.
@@ -902,6 +910,15 @@ func (fh *WritableFractalHeap) writeHeaderAt(writer Writer, addr uint64, sb *cor
 //
 // Reference: H5HFcache.c - H5HF__cache_dblock_pre_serialize().
 func (fh *WritableFractalHeap) writeDirectBlockAt(writer Writer, addr uint64, sb *core.Superblock) error {
+	buf, err := fh.encodeDirectBlock(fh.DirectBlock, sb)
+	if err != nil {
+		return err
+	}
+	return writer.WriteAtAddress(buf, addr)
+}
+
+// encodeDirectBlock builds the full-size direct block image (H5HF__cache_dblock_serialize).
+func (fh *WritableFractalHeap) encodeDirectBlock(block *WritableDirectBlock, sb *core.Superblock) ([]byte, error) {
 	// Total size is FULL block size (not just used portion!)
 	// This matches HDF5 C library behavior - blocks are fixed size.
 	//
@@ -910,21 +927,23 @@ func (fh *WritableFractalHeap) writeDirectBlockAt(writer Writer, addr uint64, sb
 	// takes it from the caller of NewWritableFractalHeap. SafeInt keeps the
 	// conversion sound for both: a size that does not fit in int could never
 	// size a Go slice anyway.
-	totalSize, err := utils.SafeInt(fh.DirectBlock.Size, "fractal heap direct block")
+	totalSize, err := utils.SafeInt(block.Size, "fractal heap direct block")
 	if err != nil {
-		return err
+		return nil, err
 	}
-
-	if uint64(len(fh.DirectBlock.Objects)) > fh.DirectBlock.Size {
-		return fmt.Errorf("fractal heap direct block image of %d bytes exceeds its size %d",
-			len(fh.DirectBlock.Objects), fh.DirectBlock.Size)
+	if uint64(len(block.Objects)) == 0 {
+		block.Objects = make([]byte, totalSize)
+	}
+	if uint64(len(block.Objects)) > block.Size {
+		return nil, fmt.Errorf("fractal heap direct block image of %d bytes exceeds its size %d",
+			len(block.Objects), block.Size)
 	}
 
 	// Objects is the block image: its prefix bytes are rewritten below, the
 	// objects sit at their heap offsets and the unused tail stays zero, as
 	// H5HF__man_dblock_create clears a new block (H5HFdblock.c:139-143).
 	buf := make([]byte, totalSize)
-	copy(buf, fh.DirectBlock.Objects)
+	copy(buf, block.Objects)
 
 	// Prefix as H5HF__cache_dblock_serialize writes it (H5HFcache.c:
 	// 2030-2058): signature, version, heap header address, block offset
@@ -934,19 +953,17 @@ func (fh *WritableFractalHeap) writeDirectBlockAt(writer Writer, addr uint64, sb
 	offset := 0
 	copy(buf[offset:], DirectBlockSignature)
 	offset += 4
-	buf[offset] = fh.DirectBlock.Version
+	buf[offset] = block.Version
 	offset++
-	writeUintVar(buf[offset:], fh.DirectBlock.HeapHeaderAddress, int(sb.OffsetSize), sb.Endianness)
+	writeUintVar(buf[offset:], block.HeapHeaderAddress, int(sb.OffsetSize), sb.Endianness)
 	offset += int(sb.OffsetSize)
-	writeUintVar(buf[offset:], fh.DirectBlock.BlockOffset, int(fh.Header.HeapOffsetSize), binary.LittleEndian)
+	writeUintVar(buf[offset:], block.BlockOffset, int(fh.Header.HeapOffsetSize), binary.LittleEndian)
 	offset += int(fh.Header.HeapOffsetSize)
 	if fh.Header.Flags&heapFlagChecksumDirectBlocks != 0 {
 		clear(buf[offset : offset+heapChecksumSize])
 		binary.LittleEndian.PutUint32(buf[offset:], core.JenkinsChecksum(buf))
 	}
-
-	// Write to file at pre-allocated address
-	return writer.WriteAtAddress(buf, addr)
+	return buf, nil
 }
 
 // readRootDirectBlockImage reads the bytes of the root direct block of a
@@ -1045,11 +1062,6 @@ func (fh *WritableFractalHeap) LoadFromFile(reader io.ReaderAt, address uint64, 
 		return fmt.Errorf("failed to open fractal heap: %w", err)
 	}
 
-	// Verify this is a simple heap we can modify (MVP limitations)
-	if hdr.CurrentRowCount != 0 {
-		return fmt.Errorf("%w: modifying a fractal heap with indirect blocks (root has %d rows)",
-			utils.ErrNotSupported, hdr.CurrentRowCount)
-	}
 	if hdr.IOFiltersLen != 0 {
 		return fmt.Errorf("%w: modifying a filtered fractal heap", utils.ErrNotSupported)
 	}
@@ -1057,68 +1069,202 @@ func (fh *WritableFractalHeap) LoadFromFile(reader io.ReaderAt, address uint64, 
 		return fmt.Errorf("%w: modifying a fractal heap without a root block", utils.ErrNotSupported)
 	}
 
-	img, err := readRootDirectBlockImage(reader, hdr, address, sb.OffsetSize)
-	if err != nil {
+	nf := newLoadedHeap(hdr, src, address, sb)
+	// A legacy heap (v0.14.2) was written with header fields inconsistent
+	// with its block (the address space and table width); migrateLegacy
+	// replaces them with the C values, so its table is not derived here.
+	var t *fractalHeapTable
+	if !nf.legacy {
+		if t, err = buildFractalHeapTable(nf.Header, sb.OffsetSize); err != nil {
+			return fmt.Errorf("failed to load fractal heap: %w", err)
+		}
+		nf.table = t
+	}
+	if err := nf.loadRootBlock(hdr, reader, sb, t); err != nil {
 		return err
 	}
-
-	// Store loaded addresses for WriteAt() support (RMW)
-	fh.loadedHeaderAddress = address
-	fh.loadedDirectBlockAddress = hdr.RootBlockAddr
-
-	// Convert read-only header to writable header
-	fh.Header = &WritableHeapHeader{
-		Version:         hdr.Version,
-		HeapIDLength:    hdr.HeapIDLen,
-		IOFiltersLength: hdr.IOFiltersLen,
-		Flags:           hdr.Flags,
-
-		MaxManagedObjectSize: hdr.MaxManagedObjSize,
-
-		NextHugeObjectID:    hdr.NextHugeObjID,
-		HugeObjectBTreeAddr: hdr.HugeObjBTreeAddr,
-
-		FreeSpace:          hdr.FreeSpaceAmount,
-		FreeSectionAddress: hdr.FreeSpaceSectionAddr,
-
-		ManagedSpaceSize:      hdr.ManagedObjSpaceSize,
-		AllocatedManagedSpace: hdr.ManagedObjAllocSize,
-		ManagedSpaceOffset:    hdr.ManagedObjIterOffset,
-		NumManagedObjects:     hdr.ManagedObjCount,
-
-		SizeHugeObjects: hdr.HugeObjSize,
-		NumHugeObjects:  hdr.HugeObjCount,
-		SizeTinyObjects: hdr.TinyObjSize,
-		NumTinyObjects:  hdr.TinyObjCount,
-
-		TableWidth:         hdr.TableWidth,
-		StartingBlockSize:  hdr.StartingBlockSize,
-		MaxDirectBlockSize: hdr.MaxDirectBlockSize,
-		MaxHeapSize:        hdr.MaxHeapSize,
-		StartingNumRows:    hdr.StartRootIndirectRows,
-		RootBlockAddress:   hdr.RootBlockAddr,
-		CurrentNumRows:     hdr.CurrentRowCount,
-
-		HeapOffsetSize: hdr.HeapOffsetSize,
-		HeapLengthSize: hdr.HeapLengthSize,
+	if err := nf.loadFreeSpaceManager(hdr, reader, sb, t); err != nil {
+		return err
 	}
-
-	// The whole block image, prefix included: the heap offsets of its
-	// objects count from the start of the block (H5HFman.c:386-399).
-	fh.DirectBlock = &WritableDirectBlock{
-		HeapHeaderAddress: address,
-		Size:              hdr.StartingBlockSize,
-		Objects:           img,
-		ChecksumEnabled:   hdr.ChecksumDirectBlocks,
+	if !nf.legacy {
+		if err := nf.validateLoadedStats(t); err != nil {
+			return fmt.Errorf("failed to load fractal heap: %w", err)
+		}
 	}
-	fh.sizeofAddr = sb.OffsetSize
-	fh.legacy = isLegacyHeapHeader(hdr.HugeObjBTreeAddr, hdr.FreeSpaceSectionAddr)
-	fh.src = src
 
 	// The free position is not in the file: the C library keeps free space
 	// in its free-space manager, and the iterator offset counts blocks, not
 	// objects. AdoptObjects derives it from the live objects.
-	fh.adopted = false
+	nf.adopted = false
+	*fh = *nf
+	return nil
+}
+
+// newLoadedHeap builds the writable heap state LoadFromFile starts from: the
+// heap header copied from the file header and the core reader that opened
+// it.
+func newLoadedHeap(hdr *FractalHeapHeader, src *core.FractalHeap, address uint64,
+	sb *core.Superblock) *WritableFractalHeap {
+	return &WritableFractalHeap{
+		Header: &WritableHeapHeader{
+			Version:         hdr.Version,
+			HeapIDLength:    hdr.HeapIDLen,
+			IOFiltersLength: hdr.IOFiltersLen,
+			Flags:           hdr.Flags,
+
+			MaxManagedObjectSize: hdr.MaxManagedObjSize,
+
+			NextHugeObjectID:    hdr.NextHugeObjID,
+			HugeObjectBTreeAddr: hdr.HugeObjBTreeAddr,
+
+			FreeSpace:          hdr.FreeSpaceAmount,
+			FreeSectionAddress: hdr.FreeSpaceSectionAddr,
+
+			ManagedSpaceSize:      hdr.ManagedObjSpaceSize,
+			AllocatedManagedSpace: hdr.ManagedObjAllocSize,
+			ManagedSpaceOffset:    hdr.ManagedObjIterOffset,
+			NumManagedObjects:     hdr.ManagedObjCount,
+
+			SizeHugeObjects: hdr.HugeObjSize,
+			NumHugeObjects:  hdr.HugeObjCount,
+			SizeTinyObjects: hdr.TinyObjSize,
+			NumTinyObjects:  hdr.TinyObjCount,
+
+			TableWidth:         hdr.TableWidth,
+			StartingBlockSize:  hdr.StartingBlockSize,
+			MaxDirectBlockSize: hdr.MaxDirectBlockSize,
+			MaxHeapSize:        hdr.MaxHeapSize,
+			StartingNumRows:    hdr.StartRootIndirectRows,
+			RootBlockAddress:   hdr.RootBlockAddr,
+			CurrentNumRows:     hdr.CurrentRowCount,
+
+			HeapOffsetSize: hdr.HeapOffsetSize,
+			HeapLengthSize: hdr.HeapLengthSize,
+		},
+		sizeofAddr: sb.OffsetSize, loadedHeaderAddress: address,
+		loadedDirectBlockAddress: hdr.RootBlockAddr,
+		legacy:                   isLegacyHeapHeader(hdr.HugeObjBTreeAddr, hdr.FreeSpaceSectionAddr),
+		src:                      src,
+	}
+}
+
+// loadRootBlock loads the heap's root: a direct block when the header has no
+// root rows, the validated indirect block tree otherwise.
+func (fh *WritableFractalHeap) loadRootBlock(hdr *FractalHeapHeader, reader io.ReaderAt,
+	sb *core.Superblock, t *fractalHeapTable) error {
+	if hdr.CurrentRowCount == 0 {
+		return fh.loadRootDirectBlock(hdr, reader, sb, t)
+	}
+	if fh.legacy {
+		return fmt.Errorf("%w: modifying a legacy fractal heap with indirect blocks", utils.ErrNotSupported)
+	}
+	root, err := fh.src.Layout()
+	if err != nil {
+		return fmt.Errorf("failed to load fractal heap blocks: %w", err)
+	}
+	rootIB, err := fh.loadIndirectLayout(root, t)
+	if err != nil {
+		return fmt.Errorf("failed to load fractal heap blocks: %w", err)
+	}
+	if uint64(rootIB.Header.NumRows) != uint64(hdr.CurrentRowCount) {
+		return fmt.Errorf("%w: fractal heap root indirect block has %d rows, header says %d",
+			utils.ErrCorrupt, rootIB.Header.NumRows, hdr.CurrentRowCount)
+	}
+	fh.RootIndirectBlock = rootIB
+	return nil
+}
+
+// loadRootDirectBlock loads a heap whose root is a single direct block.
+func (fh *WritableFractalHeap) loadRootDirectBlock(hdr *FractalHeapHeader, reader io.ReaderAt,
+	sb *core.Superblock, t *fractalHeapTable) error {
+	img, err := readRootDirectBlockImage(reader, hdr, fh.loadedHeaderAddress, sb.OffsetSize)
+	if err != nil {
+		return err
+	}
+	overhead := uint64(0)
+	if t != nil {
+		overhead = t.overhead
+	}
+	// The whole block image, prefix included: the heap offsets of its
+	// objects count from the start of the block (H5HFman.c:386-399).
+	blk := &WritableDirectBlock{
+		HeapHeaderAddress: fh.loadedHeaderAddress, BlockOffset: 0, Size: hdr.StartingBlockSize,
+		Objects: img, FreeOffset: overhead, ChecksumEnabled: hdr.ChecksumDirectBlocks,
+		addr: hdr.RootBlockAddr, loaded: true,
+	}
+	fh.DirectBlock = blk
+	fh.directByOff = map[uint64]*WritableDirectBlock{0: blk}
+	fh.DirectBlocks = make(map[uint64]*WritableDirectBlock)
+	return nil
+}
+
+// loadFreeSpaceManager loads and validates the free-space manager the heap
+// header names, when it has one, and collects its first-row sections.
+func (fh *WritableFractalHeap) loadFreeSpaceManager(hdr *FractalHeapHeader, reader io.ReaderAt,
+	sb *core.Superblock, t *fractalHeapTable) error {
+	if fh.legacy || hdr.FreeSpaceSectionAddr == 0 {
+		return nil
+	}
+	if !addrDefined(hdr.FreeSpaceSectionAddr, sb.OffsetSize) {
+		// The undefined address (all ones) means the heap has no manager; any
+		// other undefined value is corrupt.
+		if hdr.FreeSpaceSectionAddr == heapUndefAddress>>(64-8*uint(sb.OffsetSize)) {
+			return nil
+		}
+		return fmt.Errorf("%w: fractal heap has free-space manager address 0", utils.ErrCorrupt)
+	}
+	fs, err := parseHeapFreeSpace(reader, sb, fh.Header, t, hdr.FreeSpaceSectionAddr)
+	if err != nil {
+		return fmt.Errorf("failed to load fractal heap free-space manager: %w", err)
+	}
+	fh.fsMeta = fs
+	for _, sec := range fs.sections {
+		if sec.typ == fsHeapSectionFirstRow {
+			fh.rowSections = append(fh.rowSections, sec)
+		}
+	}
+	if err := fh.validateFreeSpaceBlocks(); err != nil {
+		return err
+	}
+	return fh.validateRowSections(t)
+}
+
+// validateLoadedStats checks the header statistics a loaded heap declares
+// against what its block tree and doubling table give: the managed space
+// covered by the root rows, the allocated direct block bytes, and a block
+// iterator that resolves to a slot boundary (or the end of the covered
+// rows). The live-object totals (object count and free space) are checked
+// once AdoptObjects knows the live heap IDs.
+func (fh *WritableFractalHeap) validateLoadedStats(t *fractalHeapTable) error {
+	h := fh.Header
+	span, err := t.rootSpan(uint64(h.CurrentNumRows))
+	if err != nil {
+		return err
+	}
+	if h.ManagedSpaceSize != span {
+		return fmt.Errorf("%w: fractal heap header records %d bytes of managed space, its %d root rows cover %d",
+			utils.ErrCorrupt, h.ManagedSpaceSize, h.CurrentNumRows, span)
+	}
+	var alloc uint64
+	for _, blk := range fh.directByOff {
+		if alloc, err = utils.SafeAdd(alloc, blk.Size); err != nil {
+			return fmt.Errorf("%w: fractal heap allocated size: %w", utils.ErrCorrupt, err)
+		}
+	}
+	if h.AllocatedManagedSpace != alloc {
+		return fmt.Errorf("%w: fractal heap header records %d bytes of allocated managed space, its direct blocks total %d",
+			utils.ErrCorrupt, h.AllocatedManagedSpace, alloc)
+	}
+	if h.CurrentNumRows == 0 {
+		if h.ManagedSpaceOffset != 0 {
+			return fmt.Errorf("%w: fractal heap with a root direct block records block iterator offset %d",
+				utils.ErrCorrupt, h.ManagedSpaceOffset)
+		}
+		return nil
+	}
+	if _, err := fh.resolveIterLoc(h.ManagedSpaceOffset, t); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -1140,12 +1286,11 @@ func (fh *WritableFractalHeap) legacyDataStart() uint64 {
 // of dense attributes, for example). It must be called before an insert or
 // a write.
 //
-// A heap of the C library: new objects go after the last live one; holes
-// left by deleted objects are not reused. The free-space manager, if the
-// file has one, is dropped (its address set to HADDR_UNDEF): its sections
-// would describe space this writer then fills. The C library treats such a
-// heap as one with no tracked free space (H5HFspace.c H5HF__space_start).
-// The free-space total becomes the space no live object uses.
+// Every direct block gets the free extents left by the live objects:
+// new objects reuse the lowest-offset free extent large enough, and the
+// free-space manager is rewritten from these extents on WriteAt so the C
+// library can reuse the remaining space too. Duplicate IDs (a name index and
+// a creation-order index naming one object) count once.
 //
 // A legacy heap (isLegacyHeapHeader): every live object is copied into a
 // fresh block in the C layout, with the C parameters of a dense attribute
@@ -1159,37 +1304,47 @@ func (fh *WritableFractalHeap) AdoptObjects(ids [][]byte) (map[string][]byte, er
 	if fh.src == nil {
 		return nil, errors.New("fractal heap not loaded from a file")
 	}
-	// Every live object is read through the core reader, which checks the
-	// block (its checksum included) and the object's bounds; the rewrite
-	// keeps nothing it could not read.
 	src := fh.src
 	fh.src = nil
 	if fh.legacy {
 		return fh.migrateLegacy(src, ids)
 	}
-	for _, id := range ids {
-		if _, err := src.Object(id); err != nil {
-			return nil, fmt.Errorf("live heap object %x: %w", id, err)
-		}
+	t, err := fh.ensureTable()
+	if err != nil {
+		return nil, err
 	}
-
-	end := fh.directBlockOverhead()
-	var used uint64
-	for _, id := range ids {
-		start, length, err := fh.locate(id)
-		if err != nil {
-			return nil, err
-		}
-		end = max(end, start+length)
-		used += length
+	occupied, liveBytes, count, err := fh.adoptOccupancy(src, ids, t)
+	if err != nil {
+		return nil, err
 	}
-	if used > fh.DirectBlock.Size-fh.directBlockOverhead() {
-		return nil, fmt.Errorf("live heap objects of %d bytes overfill a %d-byte direct block: %w",
-			used, fh.DirectBlock.Size, utils.ErrCorrupt)
+	if fh.Header.NumManagedObjects != count {
+		return nil, fmt.Errorf("%w: fractal heap header counts %d managed objects, the live heap IDs name %d",
+			utils.ErrCorrupt, fh.Header.NumManagedObjects, count)
 	}
-	fh.DirectBlock.FreeOffset = end
-	fh.Header.FreeSpace = fh.DirectBlock.Size - fh.directBlockOverhead() - used
-	fh.Header.FreeSectionAddress = heapUndefAddress
+	free, err := fh.computeBlockFreeExtents(t, occupied)
+	if err != nil {
+		return nil, err
+	}
+	if err := fh.validateFreeSpaceObjectsWith(free); err != nil {
+		return nil, err
+	}
+	total, err := t.totalFree(uint64(fh.Header.CurrentNumRows))
+	if err != nil {
+		return nil, fmt.Errorf("fractal heap free space: %w", err)
+	}
+	if liveBytes > total {
+		return nil, fmt.Errorf("%w: live heap objects of %d bytes exceed the heap's %d bytes of managed space",
+			utils.ErrCorrupt, liveBytes, total)
+	}
+	if fh.Header.FreeSpace != total-liveBytes {
+		return nil, fmt.Errorf("%w: fractal heap header records %d bytes of free space, its %d root rows and %d live object bytes leave %d",
+			utils.ErrCorrupt, fh.Header.FreeSpace, fh.Header.CurrentNumRows, liveBytes, total-liveBytes)
+	}
+	fh.applyAdoptedFree(t, occupied, free)
+	fh.liveBytes = liveBytes
+	if err := fh.refreshHeaderStats(); err != nil {
+		return nil, err
+	}
 	fh.adopted = true
 	return nil, nil //nolint:nilnil // a C heap keeps its heap IDs: no remap
 }
@@ -1228,6 +1383,11 @@ func (fh *WritableFractalHeap) migrateLegacy(src *core.FractalHeap, ids [][]byte
 
 	fresh := newFractalHeap(fh.DirectBlock.Size, attrHeapMaxIndex, fh.Header.HeapIDLength)
 	fresh.sizeofAddr = fh.sizeofAddr
+	t, err := buildFractalHeapTable(fresh.Header, fresh.sizeofAddr)
+	if err != nil {
+		return nil, err
+	}
+	fresh.table = t
 	fresh.resetDirectBlock()
 	remap := make(map[string][]byte, len(live))
 	for _, o := range live {
@@ -1241,15 +1401,17 @@ func (fh *WritableFractalHeap) migrateLegacy(src *core.FractalHeap, ids [][]byte
 	fresh.loadedHeaderAddress = fh.loadedHeaderAddress
 	fresh.loadedDirectBlockAddress = fh.loadedDirectBlockAddress
 	fresh.DirectBlock.HeapHeaderAddress = fh.DirectBlock.HeapHeaderAddress
+	fresh.DirectBlock.addr = fh.DirectBlock.addr
+	fresh.DirectBlock.loaded = true
 	fresh.Header.RootBlockAddress = fh.Header.RootBlockAddress
+	fresh.directByOff[0] = fresh.DirectBlock
 	*fh = *fresh
 	return remap, nil
 }
 
-// locate decodes a managed heap ID of the root direct block and returns
-// where its object lies in DirectBlock.Objects. A C heap's offsets count from
-// the start of the block and none lies in its prefix (H5HFman.c:386-395); a
-// legacy heap's offsets count from the end of its prefix.
+// locate decodes a managed heap ID of a legacy root direct block and returns
+// where its object lies in DirectBlock.Objects. Legacy heap offsets count from
+// the end of the prefix.
 func (fh *WritableFractalHeap) locate(heapID []byte) (start, length uint64, err error) {
 	offset, length, err := fh.decodeManagedID(heapID)
 	if err != nil {
@@ -1262,12 +1424,49 @@ func (fh *WritableFractalHeap) locate(heapID []byte) (start, length uint64, err 
 		return 0, 0, fmt.Errorf("%w: heap offset %d in the direct block prefix (%d bytes)",
 			ErrObjectNotFound, offset, fh.directBlockOverhead())
 	}
-	used := uint64(len(fh.DirectBlock.Objects))
-	if start > used || length > used-start {
-		return 0, 0, fmt.Errorf("%w: object at %d, %d bytes, beyond the %d used bytes of the block",
-			ErrObjectNotFound, start, length, used)
+	size := uint64(len(fh.DirectBlock.Objects))
+	if start > size || length > size-start {
+		return 0, 0, fmt.Errorf("%w: object at %d, %d bytes, beyond the %d-byte block",
+			ErrObjectNotFound, start, length, size)
 	}
 	return start, length, nil
+}
+
+// resolveObject locates a managed object in the canonical direct blocks and
+// returns its block and block-local range. A legacy heap resolves against its
+// single root direct block.
+func (fh *WritableFractalHeap) resolveObject(heapID []byte) (*WritableDirectBlock, uint64, uint64, error) {
+	if fh.legacy {
+		start, length, err := fh.locate(heapID)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		return fh.DirectBlock, start, length, nil
+	}
+	offset, length, err := fh.decodeManagedID(heapID)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	t, err := fh.ensureTable()
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	blk, ok := fh.findDirectBlock(offset)
+	if !ok {
+		return nil, 0, 0, fmt.Errorf("%w: heap object at offset %d is outside the heap's direct blocks",
+			ErrObjectNotFound, offset)
+	}
+	start := offset - blk.BlockOffset
+	if start < t.overhead {
+		return nil, 0, 0, fmt.Errorf("%w: heap offset %d in the direct block prefix (%d bytes)",
+			ErrObjectNotFound, offset, t.overhead)
+	}
+	end, addErr := utils.SafeAdd(start, length)
+	if addErr != nil || end > blk.Size || end > uint64(len(blk.Objects)) {
+		return nil, 0, 0, fmt.Errorf("%w: object at %d, %d bytes, beyond its %d-byte direct block",
+			ErrObjectNotFound, offset, length, blk.Size)
+	}
+	return blk, start, length, nil
 }
 
 // decodeManagedID decodes the offset and length of a managed heap ID
@@ -1294,10 +1493,8 @@ func (fh *WritableFractalHeap) decodeManagedID(heapID []byte) (offset, length ui
 	return offset, length, nil
 }
 
-// GetObject retrieves object by ID from fractal heap (for testing).
-//
-// For MVP:
-// - Object ID contains offset and length directly
+// GetObject retrieves object by ID from the fractal heap whose canonical
+// blocks are loaded or newly allocated.
 //
 // Parameters:
 // - heapID: object ID (returned from InsertObject)
@@ -1306,56 +1503,11 @@ func (fh *WritableFractalHeap) decodeManagedID(heapID []byte) (offset, length ui
 // - []byte: object data
 // - error: if ID invalid.
 func (fh *WritableFractalHeap) GetObject(heapID []byte) ([]byte, error) {
-	globalOffset, length, err := fh.decodeManagedID(heapID)
+	blk, start, length, err := fh.resolveObject(heapID)
 	if err != nil {
 		return nil, err
 	}
-
-	// Route to appropriate retrieval method based on heap structure
-	if fh.RootIndirectBlock != nil {
-		// Indirect root: Find correct child block
-		return fh.getObjectFromIndirect(globalOffset, length)
-	}
-
-	start, length, err := fh.locate(heapID)
-	if err != nil {
-		return nil, err
-	}
-	return slices.Clone(fh.DirectBlock.Objects[start : start+length]), nil
-}
-
-// getObjectFromIndirect retrieves object from indirect block structure.
-//
-// The global offset encodes both the block and the offset within that block.
-// We need to find which child block contains this offset.
-func (fh *WritableFractalHeap) getObjectFromIndirect(globalOffset, length uint64) ([]byte, error) {
-	// Find which block contains this offset
-	// MVP: Simple linear search through blocks
-	for blockOffset, block := range fh.DirectBlocks {
-		blockEnd := blockOffset + block.Size
-		if globalOffset >= blockOffset && globalOffset < blockEnd {
-			// Object is in this block
-			localOffset := globalOffset - blockOffset
-
-			// Validate offset within block
-			if localOffset >= uint64(len(block.Objects)) {
-				return nil, fmt.Errorf("%w: local offset %d >= used space %d in block at 0x%X",
-					ErrObjectNotFound, localOffset, len(block.Objects), blockOffset)
-			}
-
-			if localOffset+length > uint64(len(block.Objects)) {
-				return nil, fmt.Errorf("%w: object extends beyond used space in block at 0x%X",
-					ErrObjectNotFound, blockOffset)
-			}
-
-			// Extract and return object data
-			data := make([]byte, length)
-			copy(data, block.Objects[localOffset:localOffset+length])
-			return data, nil
-		}
-	}
-
-	return nil, fmt.Errorf("%w: global offset %d not found in any block", ErrObjectNotFound, globalOffset)
+	return slices.Clone(blk.Objects[start : start+length]), nil
 }
 
 // OverwriteObject overwrites an existing object in the heap (same size, in-place).
@@ -1372,36 +1524,26 @@ func (fh *WritableFractalHeap) getObjectFromIndirect(globalOffset, length uint64
 //   - error: if size doesn't match, ID invalid, or overwrite fails
 //
 // Reference: H5HF.c - H5HF_write() (in-place modification).
-//
-// MVP Limitation: Only works for managed objects in direct block.
 func (fh *WritableFractalHeap) OverwriteObject(heapID, newData []byte) error {
 	if !fh.adopted {
 		return errors.New("fractal heap loaded from file: AdoptObjects must name its live objects before a change")
 	}
-	offset, length, err := fh.locate(heapID)
+	blk, start, length, err := fh.resolveObject(heapID)
 	if err != nil {
 		return err
 	}
-
-	// Verify new data is same size
 	if uint64(len(newData)) != length {
 		return fmt.Errorf("size mismatch: old=%d, new=%d (use delete+insert for different sizes)", length, len(newData))
 	}
-
-	// Overwrite in-place
-	copy(fh.DirectBlock.Objects[offset:offset+length], newData)
-
-	// Note: No need to update header statistics (object count, allocated space remain same)
-	// This is pure in-place modification
-
+	fh.touchBlock(blk)
+	copy(blk.Objects[start:start+length], newData)
 	return nil
 }
 
-// DeleteObject marks an object as deleted in the fractal heap.
-//
-// This function is used for attribute modification when the new attribute data
-// is a different size than the old one. The old object is marked as free space,
-// and a new object is inserted with InsertObject().
+// DeleteObject marks an object as deleted in the fractal heap: its bytes
+// become free space in its direct block, merged with adjacent free extents and
+// offered to new inserts (and to the C library through the rewritten
+// free-space manager).
 //
 // Parameters:
 //   - heapID: object ID to delete
@@ -1410,34 +1552,43 @@ func (fh *WritableFractalHeap) OverwriteObject(heapID, newData []byte) error {
 //   - error: if ID invalid or deletion fails
 //
 // Reference: H5HF.c - H5HF_remove() (mark object as free).
-//
-// MVP Limitation:
-// - Marked as deleted, but space is NOT reclaimed (no free space manager).
-// - Free space accumulates until heap compaction (future work).
-// - This is acceptable for MVP (matches HDF5 C library behavior without compaction).
 func (fh *WritableFractalHeap) DeleteObject(heapID []byte) error {
 	if !fh.adopted {
 		return errors.New("fractal heap loaded from file: AdoptObjects must name its live objects before a change")
 	}
-	offset, length, err := fh.locate(heapID)
+	blk, start, length, err := fh.resolveObject(heapID)
 	if err != nil {
 		return err
 	}
-
-	// MVP: Mark space as deleted by zeroing it out
-	// In full implementation, this would add to free space list
-	// For now, we just zero the data (space is lost until compaction)
-	for i := offset; i < offset+length; i++ {
-		fh.DirectBlock.Objects[i] = 0
+	if length == 0 {
+		return fmt.Errorf("%w: cannot delete a zero-length heap object", ErrInvalidObjectID)
 	}
-
-	// Update statistics
+	if !fh.legacy {
+		if err := ensureNotFree(blk, start, start+length); err != nil {
+			return err
+		}
+	}
+	fh.touchBlock(blk)
+	clear(blk.Objects[start : start+length])
+	if err := addFreeExtent(blk, start, length); err != nil {
+		return err
+	}
+	fh.liveBytes -= length
 	fh.Header.NumManagedObjects--
-	fh.Header.FreeSpace += length
+	return fh.refreshHeaderStats()
+}
 
-	// Note: AllocatedManagedSpace stays same (space allocated but not used)
-	// This is correct - deleted objects increase free space but don't reduce allocated
-
+// ensureNotFree refuses deleting an object whose bytes are already free; an
+// object range that overlaps a free extent is not a live object (corrupt or
+// double-deleted heap ID).
+func ensureNotFree(blk *WritableDirectBlock, start, end uint64) error {
+	for _, e := range blk.free {
+		eEnd := e.start + e.length
+		if start < eEnd && e.start < end {
+			return fmt.Errorf("%w: heap object [%d, %d) in direct block at heap offset %d overlaps free space",
+				ErrObjectNotFound, start, end, blk.BlockOffset)
+		}
+	}
 	return nil
 }
 

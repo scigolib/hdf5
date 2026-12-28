@@ -218,6 +218,10 @@ func (ds *DatasetWriter) RebalanceAttributeBTree() error {
 //
 // Reference: H5Aint.c - H5A__dense_create().
 func writeAttribute(fw *FileWriter, objectAddr uint64, name string, value interface{}) error {
+	if err := fw.checkWritable(); err != nil {
+		return err
+	}
+
 	// Get superblock
 	sb := fw.file.Superblock()
 
@@ -415,6 +419,10 @@ func writeOHDRWithBoundsCheck(fw *FileWriter, objectAddr uint64, oh *core.Object
 //
 // Reference: H5Adelete.c - H5A__delete().
 func deleteAttribute(fw *FileWriter, objectAddr uint64, name string) error {
+	if err := fw.checkWritable(); err != nil {
+		return err
+	}
+
 	// Get superblock
 	sb := fw.file.Superblock()
 
@@ -486,10 +494,30 @@ func deleteDenseAttributeFromHeader(fw *FileWriter, objectAddr uint64, oh *core.
 	if err != nil {
 		return err
 	}
+	st.beginChange()
 	if err := st.remove(name, fw.RebalancingEnabled()); err != nil {
+		st.rollbackChange()
 		return err
 	}
-	return st.flush(fw, sb)
+	if err := st.flush(fw, sb); err != nil {
+		if structures.IsPostCommitCleanup(err) {
+			// The heap and both indexes were written; only superseded blocks
+			// could not be released. The in-memory change matches the file.
+			st.commitChange()
+			return err
+		}
+		var partial *structures.PartialWriteError
+		if errors.As(err, &partial) {
+			// The heap was published and a later write failed: the file is
+			// partial; refuse further mutations until reload.
+			fw.markPartialWrite(err)
+			return err
+		}
+		st.rollbackChange()
+		return err
+	}
+	st.commitChange()
+	return nil
 }
 
 // writeDenseAttribute writes attribute to existing dense storage (heap + B-tree).
@@ -519,11 +547,32 @@ func writeDenseAttribute(fw *FileWriter, objectAddr uint64, oh *core.ObjectHeade
 		return err
 	}
 
+	// The whole change is staged across the heap, both indexes and the
+	// attribute info message; an error at any step restores all of them.
+	st.beginChange()
 	if err := st.upsert(name, attr, attrMsg); err != nil {
+		st.rollbackChange()
 		return err
 	}
-
-	return st.flush(fw, sb)
+	if err := st.flush(fw, sb); err != nil {
+		if structures.IsPostCommitCleanup(err) {
+			// The heap and both indexes were written; only superseded blocks
+			// could not be released. The in-memory change matches the file.
+			st.commitChange()
+			return err
+		}
+		var partial *structures.PartialWriteError
+		if errors.As(err, &partial) {
+			// The heap was published and a later write failed: the file is
+			// partial; refuse further mutations until reload.
+			fw.markPartialWrite(err)
+			return err
+		}
+		st.rollbackChange()
+		return err
+	}
+	st.commitChange()
+	return nil
 }
 
 // encodeDenseAttribute prepares the value and encodes the attribute message.

@@ -476,29 +476,20 @@ func TestDenseAttributes_CFixtureMultiLevelTreeAppend(t *testing.T) {
 	require.GreaterOrEqual(t, tree.Depth, uint16(1))
 }
 
-// TestDenseAttributes_CFileMultiLevelHeapRefused: appending an attribute to
-// the C-written depth-1 index of h5stat_newgrat.h5 is refused explicitly with
-// ErrNotSupported because its fractal heap has an indirect root (not
-// ErrCorrupt and without touching the file); the C tools still read the
-// original object. Modifying indirect-root heaps is TASK-132.
-func TestDenseAttributes_CFileMultiLevelHeapRefused(t *testing.T) {
+// TestDenseAttributes_CFileMultiLevelHeapAppend: the C-written depth-1
+// attribute name index and indirect-root fractal heap of h5stat_newgrat.h5
+// (/DATASET_NAME, 100 attributes ATTR1..ATTR100 in a heap of 1024-byte
+// blocks) take a new attribute through OpenForWrite; every old attribute
+// survives, the new one reads back and h5dump lists all 101.
+func TestDenseAttributes_CFileMultiLevelHeapAppend(t *testing.T) {
 	file := copyFixture(t, newgratFile)
-	rawBefore, err := os.ReadFile(file)
-	require.NoError(t, err)
 
 	fw, err := OpenForWrite(file, OpenReadWrite)
 	require.NoError(t, err)
 	ds, err := fw.OpenDataset("/DATASET_NAME")
 	require.NoError(t, err)
-	err = ds.WriteAttribute("zz_go_new", int32(1))
-	require.Error(t, err)
-	require.ErrorIs(t, err, ErrNotSupported, "indirect-root heap is not modified yet")
-	require.Contains(t, err.Error(), "indirect")
+	require.NoError(t, ds.WriteAttribute("zz_go_new", int32(1)))
 	require.NoError(t, fw.Close())
-
-	rawAfter, err := os.ReadFile(file)
-	require.NoError(t, err)
-	require.Equal(t, rawBefore, rawAfter, "file unchanged after the refused append")
 
 	f, err := Open(file)
 	require.NoError(t, err)
@@ -506,18 +497,33 @@ func TestDenseAttributes_CFileMultiLevelHeapRefused(t *testing.T) {
 	require.True(t, ok)
 	attrs, err := dsRead.Attributes()
 	require.NoError(t, err)
-	require.Len(t, attrs, 100)
 	require.NoError(t, f.Close())
+	require.Len(t, attrs, 101)
+	names := make(map[string]bool, len(attrs))
+	var newValue any
+	for _, a := range attrs {
+		names[a.Name] = true
+		if a.Name == "zz_go_new" {
+			newValue, err = a.ReadValue()
+			require.NoError(t, err)
+		}
+	}
+	require.Equal(t, int32(1), newValue, "value of the appended attribute")
+	for i := 1; i <= 100; i++ {
+		require.Truef(t, names[fmt.Sprintf("ATTR%d", i)], "attribute ATTR%d of the C file", i)
+	}
 
 	h5dump, err := exec.LookPath("h5dump")
 	if err != nil {
 		t.Log("h5dump not in PATH: C check skipped")
 		return
 	}
-	out, runErr := runH5Err(h5dump, "-H", "-d", "/DATASET_NAME", file)
+	out, runErr := runH5Err(h5dump, "-d", "/DATASET_NAME", file)
 	require.NoError(t, runErr, "h5dump:\n%s", out)
 	require.NotContains(t, out, "error")
-	require.Equal(t, 100, strings.Count(out, "ATTRIBUTE \"ATTR"), "C still lists the object's attributes")
+	require.Equal(t, 100, strings.Count(out, "ATTRIBUTE \"ATTR"), "C lists the original attributes")
+	require.Contains(t, h5dumpAttrData(t, out, "zz_go_new"), "(0): 1")
+	require.Equal(t, 101, strings.Count(out, "ATTRIBUTE \""), "attributes listed by h5dump")
 }
 
 // memImageWriter is an in-memory Writer for the structures package.

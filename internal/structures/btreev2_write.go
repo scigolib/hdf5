@@ -229,6 +229,10 @@ type WritableBTreeV2 struct {
 
 	// Incremental rebalancing state (nil if disabled)
 	incrementalRebalancer *IncrementalRebalancer
+
+	// change is the snapshot of an open in-memory change (BeginChange), nil
+	// outside one.
+	change *btChange
 }
 
 // NewWritableBTreeV2 creates a new B-tree v2 for link name indexing (type 5).
@@ -482,7 +486,9 @@ func (bt *WritableBTreeV2) SearchRecord(name string) ([]byte, bool) {
 	return heapID, true
 }
 
-// UpdateRecord updates the heap ID of the record of name.
+// UpdateRecord updates the heap ID of the record of name. The record is
+// replaced by a copy in a structural clone of the tree, so a snapshot taken
+// before the update keeps the old heap ID.
 //
 // Reference: H5Adense.c - H5A__dense_write() updates B-tree when size changes.
 func (bt *WritableBTreeV2) UpdateRecord(name string, newHeapID uint64) error {
@@ -494,21 +500,32 @@ func (bt *WritableBTreeV2) UpdateRecord(name string, newHeapID uint64) error {
 		return fmt.Errorf("record not found for name: %s", name)
 	}
 
-	binary.LittleEndian.PutUint64(rec.HeapID[:], newHeapID)
+	updated := *rec
+	binary.LittleEndian.PutUint64(updated.HeapID[:], newHeapID)
 	if bt.header.Type == BTreeV2TypeLinkNameIndex {
-		rec.HeapID[linkHeapIDLen] = 0
+		updated.HeapID[linkHeapIDLen] = 0
+	}
+	bt.cloneForMutation()
+	if !replaceRecord(bt.root, rec, &updated) {
+		return fmt.Errorf("%w: record of %q not found in the tree", utils.ErrCorrupt, name)
 	}
 	return nil
 }
 
 // UpdateCreationOrderRecord sets the heap ID of the record of corder in a
-// creation order index (type 9).
+// creation order index (type 9). Like UpdateRecord it replaces the record by
+// a copy in a structural clone of the tree.
 func (bt *WritableBTreeV2) UpdateCreationOrderRecord(corder uint32, heapID [8]byte) error {
 	rec, err := bt.findByCreationOrder(corder)
 	if err != nil {
 		return err
 	}
-	rec.HeapID = heapID
+	updated := *rec
+	updated.HeapID = heapID
+	bt.cloneForMutation()
+	if !replaceRecord(bt.root, rec, &updated) {
+		return fmt.Errorf("%w: creation index %d not found in the tree", utils.ErrCorrupt, corder)
+	}
 	return nil
 }
 
@@ -546,6 +563,7 @@ func (bt *WritableBTreeV2) deleteLeafRecord(target *IndexRecord) error {
 	if bt.root == nil || bt.root.depth > 0 {
 		return fmt.Errorf("%w: deleting from a multi-level B-tree", utils.ErrNotSupported)
 	}
+	bt.cloneForMutation()
 	for i, rec := range bt.root.records {
 		if rec == target {
 			bt.root.records = slices.Delete(bt.root.records, i, i+1)
@@ -722,43 +740,11 @@ func (bt *WritableBTreeV2) WriteAt(writer Writer, allocator Allocator, sb *core.
 	if writer == nil || sb == nil || allocator == nil {
 		return errors.New("writer, superblock, or allocator is nil")
 	}
-	if bt.loadedHeaderAddress == 0 {
-		return errors.New("cannot use WriteAt: B-tree not loaded from file (use WriteToFile for new B-trees)")
-	}
-	lay, err := bt.layout(int(sb.OffsetSize))
-	if err != nil {
-		return fmt.Errorf("failed to compute B-tree node layout: %w", err)
-	}
-	bt.syncHeaderFromRoot()
-
-	newNodes, existingNodes := bt2SplitUnaddressed(bt.root)
-	if err := bt.allocateBT2Nodes(newNodes, allocator); err != nil {
-		return err
-	}
-	if bt.root != nil {
-		bt.header.RootNodeAddr = bt.root.addr
-	}
-	// Encode every node before the first write; new nodes go first, the
-	// existing nodes after them, the header last.
-	nodes := make([]*bt2Node, 0, len(newNodes)+len(existingNodes))
-	nodes = append(nodes, newNodes...)
-	nodes = append(nodes, existingNodes...)
-	images, err := bt.encodeBT2Nodes(lay, sb, nodes)
+	plan, err := bt.PrepareWrite(allocator, sb)
 	if err != nil {
 		return err
 	}
-	if err := bt.writeBT2Nodes(writer, nodes, images); err != nil {
-		return err
-	}
-
-	headerData, err := bt.encodeHeader(sb)
-	if err != nil {
-		return fmt.Errorf("failed to encode header: %w", err)
-	}
-	if err := writer.WriteAtAddress(headerData, bt.loadedHeaderAddress); err != nil {
-		return fmt.Errorf("failed to write header at 0x%X: %w", bt.loadedHeaderAddress, err)
-	}
-	return nil
+	return plan.Write(writer)
 }
 
 // bt2SplitUnaddressed splits the post-order node list of root into the nodes

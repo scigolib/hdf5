@@ -5,6 +5,7 @@ package core
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 )
 
@@ -97,44 +98,49 @@ func ModifyDenseAttribute(heap HeapWriter, btree BTreeWriter, name string, newAt
 	}
 
 	// 4. Check sizes and modify
-	if len(newAttrData) == len(oldAttrData) { //nolint:nestif // Clear size-based logic
-		// Same size → Overwrite in-place (fast path)
-		err = heap.OverwriteObject(heapID, newAttrData)
-		if err != nil {
+	if len(newAttrData) == len(oldAttrData) {
+		// Same size → Overwrite in-place (fast path); the B-tree is unchanged.
+		if err = heap.OverwriteObject(heapID, newAttrData); err != nil {
 			return fmt.Errorf("failed to overwrite heap object: %w", err)
 		}
-		// B-tree unchanged (same heap ID)
-	} else {
-		// Different size → Delete old, insert new, update B-tree
-
-		// 4a. Delete old heap object
-		err = heap.DeleteObject(heapID)
-		if err != nil {
-			return fmt.Errorf("failed to delete old heap object: %w", err)
-		}
-
-		// 4b. Insert new attribute → get new heap ID
-		newHeapIDBytes, err := heap.InsertObject(newAttrData)
-		if err != nil {
-			return fmt.Errorf("failed to insert new attribute: %w", err)
-		}
-
-		// Convert heap ID bytes to uint64
-		if len(newHeapIDBytes) != 8 {
-			return fmt.Errorf("unexpected heap ID length: %d bytes", len(newHeapIDBytes))
-		}
-		newHeapID := binary.LittleEndian.Uint64(newHeapIDBytes)
-
-		// 4c. Update B-tree record with new heap ID
-		err = btree.UpdateRecord(name, newHeapID)
-		if err != nil {
-			return fmt.Errorf("failed to update B-tree record: %w", err)
-		}
+		return nil
 	}
-
+	// Different size → new heap object and an index update.
+	//
 	// Note: Heap and B-tree are written back to file by caller (attribute_write.go)
 	// using WriteAt() methods. This function only modifies in-memory structures.
+	return replaceDenseAttribute(heap, btree, name, heapID, newAttrData)
+}
 
+// replaceDenseAttribute stages the new object first, then points the index at
+// it, then deletes the old object. A failure before the index update leaves
+// the old object live and indexed.
+func replaceDenseAttribute(heap HeapWriter, btree BTreeWriter, name string,
+	oldHeapID, newAttrData []byte) error {
+	// 4a. Insert new attribute → get new heap ID
+	newHeapIDBytes, err := heap.InsertObject(newAttrData)
+	if err != nil {
+		return fmt.Errorf("failed to insert new attribute: %w", err)
+	}
+	if len(newHeapIDBytes) != 8 {
+		return fmt.Errorf("unexpected heap ID length: %d bytes", len(newHeapIDBytes))
+	}
+	newHeapID := binary.LittleEndian.Uint64(newHeapIDBytes)
+
+	// 4b. Update B-tree record with new heap ID
+	if err = btree.UpdateRecord(name, newHeapID); err != nil {
+		// Undo the staged object: the old object is still live and indexed.
+		if delErr := heap.DeleteObject(newHeapIDBytes); delErr != nil {
+			return errors.Join(fmt.Errorf("failed to update B-tree record: %w", err),
+				fmt.Errorf("delete staged heap object: %w", delErr))
+		}
+		return fmt.Errorf("failed to update B-tree record: %w", err)
+	}
+
+	// 4c. Delete old heap object
+	if err = heap.DeleteObject(oldHeapID); err != nil {
+		return fmt.Errorf("failed to delete old heap object: %w", err)
+	}
 	return nil
 }
 

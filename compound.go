@@ -472,6 +472,9 @@ func compoundDatasetConfig(dims []uint64, opts []DatasetOption) (*datasetConfig,
 // createCompoundDataset creates a dataset of compound datatype dt, which is in
 // the decoded form of the codec (its Members set).
 func (fw *FileWriter) createCompoundDataset(name string, dt *core.DatatypeMessage, dims []uint64, opts []DatasetOption) (*DatasetWriter, error) {
+	if err := fw.checkWritable(); err != nil {
+		return nil, err
+	}
 	if err := validateDatasetName(name); err != nil {
 		return nil, err
 	}
