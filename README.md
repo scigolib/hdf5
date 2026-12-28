@@ -321,9 +321,13 @@ v0.16.2. Library packages have 80–95% test coverage.
   planned (see [ROADMAP.md](ROADMAP.md))
 - Deleting an attribute or link from a dense index with more than one B-tree level (for example an
   object with hundreds of attributes) fails with an error that wraps `ErrNotSupported`; writing
-  attributes to such an object works. Modifying a file whose dense storage uses an indirect-root
-  fractal heap (as the C library writes once dense storage grows) also fails with `ErrNotSupported`
-  without changing the file
+  attributes to such an object works. Dense storage whose fractal heap has an indirect root (as the
+  C library writes once dense storage grows) is read and modified in place: attributes can be added
+  and replaced, links can be added, and deletion works while the index has a single B-tree level.
+  Dense storage that holds huge or tiny heap objects can be read; modifying it fails with
+  `ErrNotSupported` without changing the file. If a dense change fails after its fractal heap was
+  published, the returned error reports the partial write and the writer refuses further attribute
+  and link mutations until the file is closed and reopened
 - No SWMR (single writer, multiple readers) mode and no parallel I/O. Separate `File` values are
   independent; one `File` used from several goroutines needs the caller's synchronization
 
