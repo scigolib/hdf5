@@ -22,6 +22,8 @@ This guide explains the B-tree rebalancing strategies of the library and when to
 
 HDF5 uses version 2 B-trees to store dense attribute collections (8 or more attributes) and other metadata. When attributes are deleted, records are removed from B-tree nodes, which can leave nodes underutilized (sparse).
 
+Deletion from a dense index with more than one B-tree level is not supported yet: it returns `ErrNotSupported` before anything is written. The strategies in this guide apply to single-leaf dense indexes.
+
 Rebalancing reorganizes the nodes after deletions to:
 - Keep all leaf nodes at the same depth
 - Merge underfull nodes to reduce wasted space

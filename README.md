@@ -150,6 +150,10 @@ if err := ds.WriteAttribute("units", "K"); err != nil {
 When many attributes are deleted, the B-trees that index them can become sparse: space is wasted and
 lookups slow down. The library offers three rebalancing strategies.
 
+Deletion from a dense index with more than one B-tree level is not supported yet: it returns
+`ErrNotSupported` before anything is written. The strategies below apply to single-leaf dense
+indexes.
+
 ### 1. Immediate (default) and none
 
 By default every delete rebalances, as in the C library. `WithBTreeRebalancing(false)` skips
@@ -228,7 +232,7 @@ Measure your own workload with the benchmarks in `btree_rebalancing_bench_test.g
 
 ## Current Status
 
-v0.16.1. Library packages have 80–95% test coverage.
+v0.16.2. Library packages have 80–95% test coverage.
 
 ### Reading
 - **Files not on disk**: `OpenReader(io.ReaderAt, size)` for bytes in memory, an archive member, a

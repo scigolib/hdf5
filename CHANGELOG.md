@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [v0.16.2] - 2026-12-28
 
 ### Fixed
 
@@ -19,11 +19,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pointers and lookup3 checksums in the on-disk layout (`H5B2cache.c`). Read-modify-write
   (`OpenForWrite`) loads trees of any depth, rewrites the nodes at their addresses and allocates
   new nodes for splits, writing new nodes first and the header last. Single-leaf files are
-  byte-compatible as before, and C tools (`h5dump`) read the resulting trees. Deleting attributes
-  or links from a multi-level index is refused with `ErrNotSupported` before anything is written;
-  multi-level deletion is tracked as follow-up work.
+  byte-compatible as before, and C tools (`h5dump`) read the resulting trees.
 
-  The same B-tree engine supports link name indexes (type 5), but dense link storage still keeps
+  Insertions are failure-atomic: a missing name resolver on a hash collision discovered after a
+  redistribution or root split leaves the in-memory tree and header unchanged.
+
+  Deleting attributes or links from a multi-level index is refused with `ErrNotSupported` before
+  anything is written; multi-level deletion is tracked as follow-up work. The same B-tree engine
+  supports link name indexes (type 5), but dense link storage still keeps
   its single-leaf contract and returns `ErrNotSupported` when a split or a multi-level tree is
   needed. Modifying C-written dense storage whose fractal heap has an indirect root is not
   supported yet: it returns `ErrNotSupported` without touching the file; this is mandatory
@@ -2447,4 +2450,4 @@ See [ROADMAP.md](ROADMAP.md) for detailed future plans:
 
 ---
 
-*Last Updated: 2026-12-16*
+*Last Updated: 2026-12-28*

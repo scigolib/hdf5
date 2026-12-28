@@ -1,6 +1,6 @@
 # Roadmap
 
-> **Last updated**: 2026-12-17 · **Current release**: v0.16.1 (2026-12-17) · **Next**: the user-driven
+> **Last updated**: 2026-12-28 · **Current release**: v0.16.2 (2026-12-28) · **Next**: the user-driven
 > list under "What's next"
 
 A pure Go implementation of the HDF5 file format — reading and writing, no cgo and no C library.
@@ -11,7 +11,7 @@ The HDF5 C library is the reference for format behaviour; the user-facing descri
 
 ## What the library does today
 
-Verified against the code on 2026-12-17.
+Verified against the code on 2026-12-28.
 
 ### Reading
 
@@ -39,8 +39,9 @@ Verified against the code on 2026-12-17.
 - The datatypes above on write, including variable-length strings and ragged arrays
 - Groups: symbol-table groups and dense groups (`CreateDenseGroup`); hard, soft and external links;
   user-defined links are kept unchanged
-- Attributes in compact and dense storage — write, modify, delete; objects deleted as `H5Ldelete`
-  deletes them, a group with everything only it links to
+- Attributes in compact and dense storage — write, modify, delete (dense attribute name and
+  creation-order indexes grow to any depth; deleting from a multi-level index is not supported
+  yet); objects deleted as `H5Ldelete` deletes them, a group with everything only it links to
 - Filters: GZIP, Shuffle, Fletcher32, LZF; BZIP2 is decompression-only
 - Smart B-tree rebalancing — none, lazy or incremental — chosen through the writer options
 
@@ -52,6 +53,9 @@ Each is an explicit error, never silent corruption:
 - Virtual datasets; SWMR; parallel I/O; the family and multi file drivers
 - Compact-layout datasets are not written
 - `Open` refuses a file whose groups form a hard-link cycle
+- Deleting from a multi-level dense index and modifying dense storage whose fractal heap has an
+  indirect root (as the C library writes once dense storage grows) fail with `ErrNotSupported`
+  without changing the file
 - A new file's root group gets a one-leaf B-tree where the C library writes an empty one — the
   files are valid, just not byte-identical there
 
@@ -81,6 +85,7 @@ Each is an explicit error, never silent corruption:
 | v0.15.1 | 2026-12-11 | OpenReader, scalar attribute dataspaces, fixed-size string attributes, zero-extent datasets, root-group attributes; edge-chunk and validation fixes |
 | v0.16.0 | 2026-12-16 | Append rows to a chunked dataset that starts empty (first dimension 0, maximum `Unlimited`) without rewriting it (`AppendRows`, `AppendRawRows`, `Flush`) |
 | v0.16.1 | 2026-12-17 | `ReadCompound` reads compound datasets with variable-length string members |
+| v0.16.2 | 2026-12-28 | Dense attribute name and creation-order B-trees grow past 240 attributes (multi-level v2 B-trees, #113) |
 
 ---
 
@@ -94,6 +99,11 @@ Each is an explicit error, never silent corruption:
 ---
 
 ## What's next
+
+**Shipped in v0.16.2** — dense attribute name and creation-order indexes are real multi-level v2
+B-trees (the C library's redistribute and split algorithm), so writing more than 240 attributes to
+one object no longer fails with `b-tree node is full` (#113). RMW loads trees of any depth, rewrites
+existing nodes in place and allocates new nodes for splits; C tools read the files.
 
 **Shipped in v0.16.1** — `ReadCompound` reads compound datasets with variable-length string members
 (the record's length, heap reference and heap object size are checked as the C library does).
