@@ -31,8 +31,8 @@ built with it needs no C toolchain and no HDF5 installation, on any platform Go 
   `Close`) makes the rows readable.
 - **Datatypes**: integers, floating point (including FP8 and bfloat16), fixed and variable-length
   strings, arrays, enums, compounds (variable-length string members are read), references, opaque.
-- **Groups, attributes and links**: both group formats, compact and dense attribute storage, hard,
-  soft and external links.
+- **Groups, attributes and links**: both group formats, compact and dense attribute storage (dense
+  attribute indexes grow to any depth as more attributes are added), hard, soft and external links.
 - **Reading without a file on disk**: `OpenReader(io.ReaderAt, size)` reads bytes in memory, an
   archive member, a range of a larger file or a remote object.
 - **C-library-compatible attribute types**: `FixedStringValue` writes a fixed-length string attribute
@@ -315,6 +315,11 @@ v0.16.1. Library packages have 80–95% test coverage.
   returned the undecoded bytes as values
 - A file whose groups form a hard-link cycle (a link back to an ancestor group) is refused by `Open`;
   planned (see [ROADMAP.md](ROADMAP.md))
+- Deleting an attribute or link from a dense index with more than one B-tree level (for example an
+  object with hundreds of attributes) fails with an error that wraps `ErrNotSupported`; writing
+  attributes to such an object works. Modifying a file whose dense storage uses an indirect-root
+  fractal heap (as the C library writes once dense storage grows) also fails with `ErrNotSupported`
+  without changing the file
 - No SWMR (single writer, multiple readers) mode and no parallel I/O. Separate `File` values are
   independent; one `File` used from several goroutines needs the caller's synchronization
 

@@ -51,8 +51,8 @@ func NewDenseAttributeWriter(objectAddr uint64) *DenseAttributeWriter {
 		// The C attribute heap parameters (H5Oprivate.h:57-64).
 		fractalHeap: structures.NewAttributeFractalHeap(),
 		// The attribute name index (B-tree type 8, H5Adense.c:211-225). C
-		// uses 512-byte nodes (H5A_NAME_BT2_NODE_SIZE); this writer keeps a
-		// single leaf, so a 4 KiB node holds 240 records instead of 29. The
+		// uses 512-byte nodes (H5A_NAME_BT2_NODE_SIZE); a 4 KiB node holds
+		// 240 records per leaf instead of 29, and splits as leaves fill. The
 		// node size is in the header, which C reads.
 		btree: structures.NewAttributeNameIndex(4096),
 		attrInfo: &core.AttributeInfoMessage{

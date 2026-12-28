@@ -342,11 +342,12 @@ func (st *denseAttributeStorage) flush(fw *FileWriter, sb *core.Superblock) erro
 	if err := st.heap.WriteAt(fw.writer, sb); err != nil {
 		return fmt.Errorf("failed to write updated heap: %w", err)
 	}
-	if err := st.names.WriteAt(fw.writer, sb); err != nil {
+	allocator := fw.writer.Allocator()
+	if err := st.names.WriteAt(fw.writer, allocator, sb); err != nil {
 		return fmt.Errorf("failed to write attribute name index: %w", err)
 	}
 	if st.corder != nil {
-		if err := st.corder.WriteAt(fw.writer, sb); err != nil {
+		if err := st.corder.WriteAt(fw.writer, allocator, sb); err != nil {
 			return fmt.Errorf("failed to write attribute creation order index: %w", err)
 		}
 	}

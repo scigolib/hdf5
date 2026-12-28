@@ -41,8 +41,8 @@ func TestBTreeV2_DeleteRecordWithRebalancing_SingleRecord(t *testing.T) {
 	if bt.header.NumRecordsRoot != 0 {
 		t.Errorf("NumRecordsRoot = %d, want 0", bt.header.NumRecordsRoot)
 	}
-	if len(bt.records) != 0 {
-		t.Errorf("len(records) = %d, want 0", len(bt.records))
+	if len(bt.GetRecords()) != 0 {
+		t.Errorf("len(records) = %d, want 0", len(bt.GetRecords()))
 	}
 }
 
@@ -92,8 +92,8 @@ func TestBTreeV2_DeleteRecordWithRebalancing_MultipleRecords(t *testing.T) {
 	if bt.header.TotalRecords != 5 {
 		t.Errorf("TotalRecords = %d, want 5", bt.header.TotalRecords)
 	}
-	if len(bt.records) != 5 {
-		t.Errorf("len(records) = %d, want 5", len(bt.records))
+	if len(bt.GetRecords()) != 5 {
+		t.Errorf("len(records) = %d, want 5", len(bt.GetRecords()))
 	}
 }
 
@@ -142,8 +142,8 @@ func TestBTreeV2_DeleteRecordWithRebalancing_DeleteAll(t *testing.T) {
 	if bt.header.TotalRecords != 0 {
 		t.Errorf("TotalRecords = %d, want 0", bt.header.TotalRecords)
 	}
-	if len(bt.records) != 0 {
-		t.Errorf("len(records) = %d, want 0", len(bt.records))
+	if len(bt.GetRecords()) != 0 {
+		t.Errorf("len(records) = %d, want 0", len(bt.GetRecords()))
 	}
 }
 
@@ -453,7 +453,7 @@ func TestBTreeV2_GetSiblings(t *testing.T) {
 	bt := NewWritableBTreeV2(DefaultBTreeV2NodeSize)
 
 	// MVP: Single leaf has no siblings
-	left, right := bt.getSiblings(bt.leaf)
+	left, right := bt.getSiblings(nil)
 
 	if left != nil {
 		t.Error("Expected nil left sibling for single-leaf tree")

@@ -2703,18 +2703,9 @@ func (fw *FileWriter) RebalancingEnabled() bool {
 //   - Periodic maintenance to optimize sparse B-trees
 //   - Before closing file to ensure optimal structure
 //
-// Performance (for current MVP with single-leaf B-trees):
-//   - Small files (<10 datasets): <1ms (instant)
-//   - Medium files (10-100 datasets): 1-10ms
-//   - Large files (100+ datasets): 10-100ms
-//
-// Future (when multi-level B-trees implemented):
-//   - Small datasets (<1000 attrs): <10ms per dataset
-//   - Medium datasets (1000-10000 attrs): 10-100ms per dataset
-//   - Large datasets (10000+ attrs): 100ms-1s per dataset
-//
-// Note: This operation is I/O bound (reads/writes B-tree nodes to disk).
-// For gigabyte-scale data, consider running during off-peak hours.
+// A single-leaf B-tree is already compact (the call is a no-op); a
+// multi-level B-tree is refused with ErrNotSupported until multi-level
+// deletion/rebalancing is implemented (TASK-131).
 //
 // Example:
 //

@@ -18,7 +18,7 @@ func TestBTreeV2_Creation(t *testing.T) {
 
 	require.NotNil(t, bt)
 	require.NotNil(t, bt.header)
-	require.NotNil(t, bt.leaf)
+	require.NotNil(t, bt.root)
 	require.Equal(t, uint32(4096), bt.nodeSize)
 	require.Equal(t, [4]byte{'B', 'T', 'H', 'D'}, bt.header.Signature)
 	require.Equal(t, uint8(0), bt.header.Version)
@@ -28,7 +28,7 @@ func TestBTreeV2_Creation(t *testing.T) {
 	require.Equal(t, DefaultBTreeV2SplitPercent, bt.header.SplitPercent)
 	require.Equal(t, DefaultBTreeV2MergePercent, bt.header.MergePercent)
 	require.Equal(t, uint64(0), bt.header.TotalRecords)
-	require.Empty(t, bt.records)
+	require.Empty(t, bt.GetRecords())
 }
 
 // TestBTreeV2_InsertSingleRecord tests inserting a single record.
@@ -39,16 +39,16 @@ func TestBTreeV2_InsertSingleRecord(t *testing.T) {
 	err := bt.InsertRecord("link1", heapID)
 	require.NoError(t, err)
 
-	require.Equal(t, 1, len(bt.records))
+	require.Equal(t, 1, len(bt.GetRecords()))
 	require.Equal(t, uint64(1), bt.header.TotalRecords)
 	require.Equal(t, uint16(1), bt.header.NumRecordsRoot)
 
 	// Verify hash is computed
 	expectedHash := jenkinsHash("link1")
-	require.Equal(t, expectedHash, bt.records[0].NameHash)
+	require.Equal(t, expectedHash, bt.GetRecords()[0].NameHash)
 
 	// Verify heap ID is stored (7 bytes)
-	require.NotEqual(t, [8]byte{}, bt.records[0].HeapID)
+	require.NotEqual(t, [8]byte{}, bt.GetRecords()[0].HeapID)
 }
 
 // TestBTreeV2_InsertMultipleRecords tests inserting multiple records and sorting.
@@ -64,13 +64,13 @@ func TestBTreeV2_InsertMultipleRecords(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	require.Equal(t, 4, len(bt.records))
+	require.Equal(t, 4, len(bt.GetRecords()))
 	require.Equal(t, uint64(4), bt.header.TotalRecords)
 	require.Equal(t, uint16(4), bt.header.NumRecordsRoot)
 
 	// Verify records are sorted by hash
-	for i := 0; i < len(bt.records)-1; i++ {
-		require.Less(t, bt.records[i].NameHash, bt.records[i+1].NameHash,
+	for i := 0; i < len(bt.GetRecords())-1; i++ {
+		require.Less(t, bt.GetRecords()[i].NameHash, bt.GetRecords()[i+1].NameHash,
 			"Records should be sorted by name hash")
 	}
 
@@ -78,7 +78,7 @@ func TestBTreeV2_InsertMultipleRecords(t *testing.T) {
 	for _, name := range names {
 		expectedHash := jenkinsHash(name)
 		found := false
-		for _, record := range bt.records {
+		for _, record := range bt.GetRecords() {
 			if record.NameHash == expectedHash {
 				found = true
 				break
@@ -134,33 +134,33 @@ func TestBTreeV2_LargeScale(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	require.Equal(t, 100, len(bt.records))
+	require.Equal(t, 100, len(bt.GetRecords()))
 	require.Equal(t, uint64(100), bt.header.TotalRecords)
 
 	// Verify all records are sorted
-	for i := 0; i < len(bt.records)-1; i++ {
-		require.Less(t, bt.records[i].NameHash, bt.records[i+1].NameHash)
+	for i := 0; i < len(bt.GetRecords())-1; i++ {
+		require.Less(t, bt.GetRecords()[i].NameHash, bt.GetRecords()[i+1].NameHash)
 	}
 }
 
-// TestBTreeV2_NodeSizeExceeded tests error handling for full nodes.
+// TestBTreeV2_NodeSizeExceeded: a full leaf is no longer an error; the root
+// leaf is split into two leaves under a new internal root (H5B2__split_root)
+// and the record is inserted.
 func TestBTreeV2_NodeSizeExceeded(t *testing.T) {
 	bt := NewWritableBTreeV2(128) // Very small node
 
-	// Calculate max records
 	maxRecords := bt.calculateMaxRecords()
 	require.Greater(t, maxRecords, 0)
 
-	// Insert up to max
 	for i := 0; i < maxRecords; i++ {
-		err := bt.InsertRecord(fmt.Sprintf("link%d", i), uint64(i))
-		require.NoError(t, err)
+		require.NoErrorf(t, bt.InsertRecord(fmt.Sprintf("link%d", i), uint64(i)), "insert %d", i)
 	}
+	require.Equal(t, uint16(0), bt.header.Depth)
 
-	// Next insertion should fail
-	err := bt.InsertRecord("overflow", 0xFFFF)
-	require.Error(t, err)
-	require.Equal(t, ErrBTreeNodeFull, err)
+	require.NoError(t, bt.InsertRecord("overflow", 0xFFFF))
+	require.Equal(t, uint16(1), bt.header.Depth, "inserting past a full root raises the tree")
+	require.Equal(t, uint64(maxRecords+1), bt.header.TotalRecords)
+	require.Len(t, bt.GetRecords(), maxRecords+1)
 }
 
 // TestBTreeV2_UTF8Names tests Unicode link names.
@@ -184,11 +184,11 @@ func TestBTreeV2_UTF8Names(t *testing.T) {
 		require.NoError(t, err, "Should handle UTF-8 name: %s", name)
 	}
 
-	require.Equal(t, len(names), len(bt.records))
+	require.Equal(t, len(names), len(bt.GetRecords()))
 
 	// Verify hashes are unique (high probability)
 	hashMap := make(map[uint32]bool)
-	for _, record := range bt.records {
+	for _, record := range bt.GetRecords() {
 		require.False(t, hashMap[record.NameHash], "Hash collision detected")
 		hashMap[record.NameHash] = true
 	}
@@ -565,7 +565,7 @@ func TestBTreeV2_HeapIDEncoding(t *testing.T) {
 	require.NoError(t, err)
 
 	// Verify 7-byte encoding
-	record := bt.records[0]
+	record := bt.GetRecords()[0]
 	require.NotEqual(t, [8]byte{}, record.HeapID)
 
 	// Verify heap ID is non-zero

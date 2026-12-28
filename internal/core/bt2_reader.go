@@ -38,17 +38,20 @@ type bt2NodeInfo struct {
 // bt2Header is a decoded, checked version 2 B-tree header
 // (H5B2__cache_hdr_deserialize, H5B2cache.c:224-320).
 type bt2Header struct {
-	addr        uint64
-	addrSize    uint64
-	typ         uint8
-	nodeSize    uint64
-	rrecSize    uint64
-	depth       int
-	rootAddr    uint64
-	rootNrec    uint64
-	allNrec     uint64
-	maxNrecSize int
-	info        []bt2NodeInfo // One per depth, 0 = leaves.
+	addr         uint64
+	addrSize     uint64
+	typ          uint8
+	nodeSize     uint64
+	rrecSize     uint64
+	depth        int
+	splitPercent uint8
+	mergePercent uint8
+	rootAddr     uint64 // normalized: undefined when the root is empty
+	rootAddrRaw  uint64 // as stored in the header
+	rootNrec     uint64
+	allNrec      uint64
+	maxNrecSize  int
+	info         []bt2NodeInfo // One per depth, 0 = leaves.
 }
 
 // readBT2Header reads the header at addr:
@@ -87,16 +90,18 @@ func readBT2Header(r io.ReaderAt, sb *Superblock, addr uint64, wantTypes ...uint
 	}
 
 	h := &bt2Header{
-		addr:     addr,
-		addrSize: uint64(sb.OffsetSize),
-		typ:      buf[5],
-		nodeSize: uint64(binary.LittleEndian.Uint32(buf[6:])),
-		rrecSize: uint64(binary.LittleEndian.Uint16(buf[10:])),
-		depth:    int(binary.LittleEndian.Uint16(buf[12:])),
+		addr:         addr,
+		addrSize:     uint64(sb.OffsetSize),
+		typ:          buf[5],
+		nodeSize:     uint64(binary.LittleEndian.Uint32(buf[6:])),
+		rrecSize:     uint64(binary.LittleEndian.Uint16(buf[10:])),
+		depth:        int(binary.LittleEndian.Uint16(buf[12:])),
+		splitPercent: buf[14],
+		mergePercent: buf[15],
 	}
-	// buf[14], buf[15]: split and merge percentages, used only when writing.
 	p := 16
 	h.rootAddr = readLayoutAddress(buf[p:], os, sb.Endianness)
+	h.rootAddrRaw = h.rootAddr
 	p += os
 	h.rootNrec = uint64(binary.LittleEndian.Uint16(buf[p:]))
 	h.allNrec = readUint64(buf[p+2:], ls, sb.Endianness)
@@ -338,6 +343,186 @@ func (h *bt2Header) checkNodePrefix(buf []byte, sig, what string, addr uint64) e
 	}
 
 	return nil
+}
+
+// BT2TreeNode is one node of a version 2 B-tree read whole.
+type BT2TreeNode struct {
+	Depth    int
+	Nrec     int
+	AllNrec  uint64
+	Addr     uint64
+	Records  [][]byte       // raw rrec_size record bytes in key order
+	Children []*BT2TreeNode // internal nodes: Nrec+1 children in key order
+}
+
+// BT2Tree is a version 2 B-tree read whole from a file: its header fields
+// and the tree of nodes, every node and pointer checked as the streaming
+// reader walk checks them (signature, version, type, checksum over the used
+// bytes, record counts, pointer widths, file bounds, no node twice, total
+// bytes read within the file).
+type BT2Tree struct {
+	Type         uint8
+	NodeSize     uint32
+	RrecSize     uint16
+	Depth        uint16
+	SplitPercent uint8
+	MergePercent uint8
+	RootAddr     uint64 // as stored in the header
+	RootNrec     uint16
+	TotalRecords uint64
+	Root         *BT2TreeNode // nil when the tree has no records
+}
+
+// ReadBT2Tree reads the version 2 B-tree of one of wantTypes whose header is
+// at addr into a node tree. It accepts the same files as the streaming walk
+// (including the legacy CRC32 checksums through readChecksummedBlockLegacy)
+// and rejects the same corrupt shapes, wrapping utils.ErrCorrupt. An empty
+// tree (no records) has Root nil; RootAddr keeps the header's root address.
+func ReadBT2Tree(r io.ReaderAt, sb *Superblock, addr uint64, wantTypes ...uint8) (*BT2Tree, error) {
+	h, err := readBT2Header(r, sb, addr, wantTypes...)
+	if err != nil {
+		return nil, err
+	}
+	tree := &BT2Tree{
+		Type:         h.typ,
+		NodeSize:     uint32(h.nodeSize), //nolint:gosec // G115: node size is a 4-byte header field
+		RrecSize:     uint16(h.rrecSize), //nolint:gosec // G115: record size is a 2-byte header field
+		Depth:        uint16(h.depth),    //nolint:gosec // G115: depth is a 2-byte header field
+		SplitPercent: h.splitPercent,
+		MergePercent: h.mergePercent,
+		RootAddr:     h.rootAddrRaw,
+		RootNrec:     uint16(h.rootNrec), //nolint:gosec // G115: root record count is a 2-byte header field
+		TotalRecords: h.allNrec,
+	}
+	if h.rootAddr == undefinedAddress {
+		return tree, nil
+	}
+
+	l := &bt2TreeLoader{
+		r:       r,
+		sb:      sb,
+		h:       h,
+		visited: map[uint64]bool{},
+		budget:  newBlockBudget(r, sb),
+	}
+	root, err := l.node(h.rootAddr, h.depth, h.rootNrec)
+	if err != nil {
+		return nil, err
+	}
+	if root.AllNrec != h.allNrec {
+		return nil, fmt.Errorf("%w: v2 B-tree at 0x%X holds %d records, its header says %d",
+			utils.ErrCorrupt, h.addr, root.AllNrec, h.allNrec)
+	}
+	tree.Root = root
+	return tree, nil
+}
+
+// bt2TreeLoader is the state of one ReadBT2Tree load.
+type bt2TreeLoader struct {
+	r       io.ReaderAt
+	sb      *Superblock
+	h       *bt2Header
+	visited map[uint64]bool
+	budget  *blockBudget
+}
+
+// node reads the node at addr, at depth with nrec records, and its children.
+func (l *bt2TreeLoader) node(addr uint64, depth int, nrec uint64) (*BT2TreeNode, error) {
+	h := l.h
+	what := "v2 B-tree leaf"
+	sig := bt2LeafSig
+	if depth > 0 {
+		what, sig = "v2 B-tree internal node", bt2InternalSig
+	}
+	if l.visited[addr] {
+		return nil, fmt.Errorf("%w: %s at 0x%X is reached twice", utils.ErrCorrupt, what, addr)
+	}
+	l.visited[addr] = true
+	if nrec > h.info[depth].maxNrec {
+		return nil, fmt.Errorf("%w: %s at 0x%X has %d records, the most is %d",
+			utils.ErrCorrupt, what, addr, nrec, h.info[depth].maxNrec)
+	}
+	if err := checkRegion(l.r, l.sb, addr, h.nodeSize, what); err != nil {
+		return nil, fmt.Errorf("%w: %w", utils.ErrCorrupt, err)
+	}
+	ptr := uint64(0)
+	if depth > 0 {
+		ptr = h.pointerSize(depth)
+	}
+	span := bt2NodePrefix + nrec*h.rrecSize + 4
+	if depth > 0 {
+		span += (nrec + 1) * ptr
+	}
+	if err := l.budget.charge(span, addr, "v2 B-tree"); err != nil {
+		return nil, err
+	}
+	buf, err := readChecksummedBlockLegacy(l.r, l.sb, addr, span, what)
+	if err != nil {
+		return nil, err
+	}
+	if err := h.checkNodePrefix(buf, sig, what, addr); err != nil {
+		return nil, err
+	}
+
+	recs := buf[bt2NodePrefix:]
+	node := &BT2TreeNode{
+		Depth:   depth,
+		Nrec:    int(nrec), //nolint:gosec // G115: bounded by maxNrecSize <= 2 bytes
+		AllNrec: nrec,
+		Addr:    addr,
+		Records: make([][]byte, nrec),
+	}
+	for i := uint64(0); i < nrec; i++ {
+		node.Records[i] = recs[i*h.rrecSize : (i+1)*h.rrecSize]
+	}
+	if depth == 0 {
+		return node, nil
+	}
+	if err := l.readChildren(node, depth, nrec, buf[bt2NodePrefix+nrec*h.rrecSize:], ptr); err != nil {
+		return nil, err
+	}
+	return node, nil
+}
+
+// readChildren parses the nrec+1 child pointers of the internal node node
+// at depth, reads each child and sets node.Children and node.AllNrec.
+func (l *bt2TreeLoader) readChildren(node *BT2TreeNode, depth int, nrec uint64, ptrs []byte, ptr uint64) error {
+	addr := node.Addr
+	os := int(l.sb.OffsetSize)
+	total := nrec
+	node.Children = make([]*BT2TreeNode, 0, nrec+1)
+	for i := uint64(0); i <= nrec; i++ {
+		child, childNrec, childAll := l.childPointer(ptrs[i*ptr:], os, depth)
+		if child == undefinedAddress || childNrec == 0 {
+			return fmt.Errorf("%w: v2 B-tree internal node at 0x%X: child %d is empty", utils.ErrCorrupt, addr, i)
+		}
+		got, err := l.node(child, depth-1, childNrec)
+		if err != nil {
+			return err
+		}
+		if got.AllNrec != childAll {
+			return fmt.Errorf("%w: v2 B-tree node at 0x%X holds %d records, its parent says %d",
+				utils.ErrCorrupt, child, got.AllNrec, childAll)
+		}
+		total += got.AllNrec
+		node.Children = append(node.Children, got)
+	}
+	node.AllNrec = total
+	return nil
+}
+
+// childPointer decodes one child pointer of an internal node at depth: the
+// child's address, its record count and, below depth 1, its subtree record
+// count.
+func (l *bt2TreeLoader) childPointer(p []byte, os, depth int) (child, childNrec, childAll uint64) {
+	h := l.h
+	child = readLayoutAddress(p, os, l.sb.Endianness)
+	childNrec = readUint64(p[os:], h.maxNrecSize, binary.LittleEndian)
+	childAll = childNrec
+	if depth > 1 {
+		childAll = readUint64(p[os+h.maxNrecSize:], h.info[depth-1].cumMaxNrecSize, binary.LittleEndian)
+	}
+	return child, childNrec, childAll
 }
 
 // children walks the nrec+1 children of an internal node in order, passing

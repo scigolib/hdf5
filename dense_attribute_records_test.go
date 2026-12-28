@@ -459,7 +459,7 @@ func TestOpenDataset_CompactAttributeInfoNotDense(t *testing.T) {
 	require.NoError(t, ds.RebalanceAttributeBTree(), "nothing to rebalance")
 }
 
-// indexCreationOrder turns the dense attributes of path, written in the
+// indexCreationOrder turns the dense attributes of /d, written in the
 // order of names, into those of an object created with
 // H5Pset_attr_creation_order(TRACKED | INDEXED): records with creation
 // indexes 0..n-1 in a name index and a creation order index (H5Adense.c:
@@ -467,11 +467,20 @@ func TestOpenDataset_CompactAttributeInfoNotDense(t *testing.T) {
 // index (H5Oainfo.c:194-220), and an object header that tracks and indexes
 // creation order (H5Oint.c:254; H5Opkg.h:85-107). The C library writes no
 // such file from its tools, so the test builds one.
-func indexCreationOrder(t *testing.T, file, path string, names []string) {
+func indexCreationOrder(t *testing.T, file string, names []string) {
+	t.Helper()
+	indexCreationOrderWithNodeSize(t, file, names, 512)
+}
+
+// indexCreationOrderWithNodeSize is indexCreationOrder with the given name
+// and creation order index node size: 512 as C creates them
+// (H5A_NAME_BT2_NODE_SIZE, H5A_CORDER_BT2_NODE_SIZE) or 4096 as this
+// library writes them.
+func indexCreationOrderWithNodeSize(t *testing.T, file string, names []string, nodeSize uint32) {
 	t.Helper()
 	fw, err := OpenForWrite(file, OpenReadWrite)
 	require.NoError(t, err)
-	ds, err := fw.OpenDataset(path)
+	ds, err := fw.OpenDataset("/d")
 	require.NoError(t, err)
 	sb := fw.file.Superblock()
 	oh, err := core.ReadObjectHeader(fw.writer.Reader(), ds.address, sb)
@@ -479,10 +488,8 @@ func indexCreationOrder(t *testing.T, file, path string, names []string) {
 	st, err := loadDenseAttributeStorage(fw, ds.address, oh, sb)
 	require.NoError(t, err)
 
-	// 512-byte nodes as C creates them (H5A_NAME_BT2_NODE_SIZE,
-	// H5A_CORDER_BT2_NODE_SIZE).
-	byName := structures.NewAttributeNameIndex(512)
-	byOrder := structures.NewAttributeCreationOrderIndex(512)
+	byName := structures.NewAttributeNameIndex(nodeSize)
+	byOrder := structures.NewAttributeCreationOrderIndex(nodeSize)
 	for i, n := range names {
 		rec, found, err := st.names.FindRecord(n)
 		require.NoError(t, err)
@@ -603,7 +610,7 @@ func trackCreationOrderHeader(t *testing.T, file string, addr uint64, ainfo []by
 func TestDenseAttributes_CreationOrderIndex(t *testing.T) {
 	names := []string{"zeta", "alpha", "mid", "beta", "omega", "gamma", "delta", "kappa", "eta"}
 	file := writeDenseAttrFile(t, SuperblockV2, names)
-	indexCreationOrder(t, file, "/d", names)
+	indexCreationOrder(t, file, names)
 
 	fw, err := OpenForWrite(file, OpenReadWrite)
 	require.NoError(t, err)

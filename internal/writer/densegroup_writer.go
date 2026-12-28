@@ -11,6 +11,7 @@ import (
 
 	"github.com/scigolib/hdf5/internal/core"
 	"github.com/scigolib/hdf5/internal/structures"
+	"github.com/scigolib/hdf5/internal/utils"
 )
 
 // DenseGroupWriter manages dense group creation.
@@ -162,7 +163,13 @@ func (dgw *DenseGroupWriter) WriteToFile(fw *FileWriter, allocator *Allocator, s
 		copy(idBuf[:], heapID)
 		heapIDUint64 := binary.LittleEndian.Uint64(idBuf[:])
 
-		// 1d. Insert into B-tree v2
+		// 1d. Insert into B-tree v2. Production dense link storage keeps its
+		// single-leaf contract: a group that would need a split is refused
+		// before anything is written (TASK-133).
+		if dgw.btree.NeedsSplitForInsert() {
+			return 0, fmt.Errorf("failed to insert link %s into B-tree: %w: link name index needs a node split",
+				link.name, utils.ErrNotSupported)
+		}
 		err = dgw.btree.InsertRecord(link.name, heapIDUint64)
 		if err != nil {
 			return 0, fmt.Errorf("failed to insert link %s into B-tree: %w", link.name, err)

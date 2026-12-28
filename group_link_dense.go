@@ -24,9 +24,11 @@ const linkHeapIDLen = 7
 // links (v2 B-tree type 6): a group that indexes link creation order is
 // refused before this is built.
 //
-// The writable v2 B-tree holds a single leaf and the writable heap a single
-// root direct block, so a change that needs a B-tree split or a second heap
-// block is refused with ErrNotSupported before anything is written.
+// The v2 B-tree engine supports multi-level trees, but production dense link
+// storage keeps its single-leaf contract for now: a link name index that would
+// need a node split (or a loaded multi-level index) and a heap that would need
+// a second block are refused with ErrNotSupported before anything is written
+// (TASK-133 enables multi-level link indexes explicitly).
 type denseLinkStorage struct {
 	sb    *core.Superblock
 	heap  *structures.WritableFractalHeap
@@ -37,8 +39,8 @@ type denseLinkStorage struct {
 // does (H5Gdense.c:243-300), with this library's deviations: one 64 KiB
 // root direct block (structures.NewLinkFractalHeap) instead of a 512-byte
 // starting block, and name index nodes of denseIndexNodeSize instead of 512
-// bytes, which give the single leaf room before a split would be needed.
-// Both are valid parameters the C library reads as written.
+// bytes, which give the single leaf room (371 links) before a split would be
+// needed. Both are valid parameters the C library reads as written.
 func newDenseLinkStorage(sb *core.Superblock) (*denseLinkStorage, error) {
 	heap := structures.NewLinkFractalHeap()
 	if err := heap.SetAddressSize(sb.OffsetSize); err != nil {
@@ -84,6 +86,10 @@ func (fw *FileWriter) loadDenseLinkStorage(linfo *core.LinkInfoMessage) (*denseL
 	if st.names.Type() != structures.BTreeV2TypeLinkNameIndex {
 		return nil, fmt.Errorf("%w: link name index at 0x%X has B-tree type %d",
 			utils.ErrCorrupt, linfo.NameBTreeAddress, st.names.Type())
+	}
+	if st.names.Depth() != 0 {
+		return nil, fmt.Errorf("%w: link name index at 0x%X has depth %d (multi-level link indexes are not modified yet)",
+			ErrNotSupported, linfo.NameBTreeAddress, st.names.Depth())
 	}
 	st.names.SetNameResolver(st.recordName)
 
@@ -142,6 +148,10 @@ func (st *denseLinkStorage) link(rec structures.IndexRecord) (*core.LinkMessage,
 // into the heap, a record with its heap ID into the name index
 // (H5G__dense_insert, H5Gdense.c:344-431).
 func (st *denseLinkStorage) insert(name string, data []byte) error {
+	if st.names.NeedsSplitForInsert() {
+		return fmt.Errorf("%w: the link name index needs a node split for link %q: %w",
+			ErrNotSupported, name, structures.ErrBTreeNodeFull)
+	}
 	id, err := st.heap.InsertObject(data)
 	if errors.Is(err, structures.ErrObjectTooLarge) {
 		return fmt.Errorf("%w: link %q of %d bytes is a huge heap object: %w", ErrNotSupported, name, len(data), err)
@@ -157,11 +167,7 @@ func (st *denseLinkStorage) insert(name string, data []byte) error {
 	}
 	var rec [8]byte
 	copy(rec[:], id)
-	err = st.names.InsertNameRecord(name, rec, 0, 0)
-	if errors.Is(err, structures.ErrBTreeNodeFull) {
-		return fmt.Errorf("%w: the link name index needs a node split for link %q: %w", ErrNotSupported, name, err)
-	}
-	if err != nil {
+	if err := st.names.InsertNameRecord(name, rec, 0, 0); err != nil {
 		return fmt.Errorf("insert link %q into name index: %w", name, err)
 	}
 	return nil
@@ -219,7 +225,7 @@ func (st *denseLinkStorage) flush(fw *FileWriter) error {
 	if err := st.heap.WriteAt(fw.writer, st.sb); err != nil {
 		return fmt.Errorf("write dense link heap: %w", err)
 	}
-	if err := st.names.WriteAt(fw.writer, st.sb); err != nil {
+	if err := st.names.WriteAt(fw.writer, fw.writer.Allocator(), st.sb); err != nil {
 		return fmt.Errorf("write link name index: %w", err)
 	}
 	return nil

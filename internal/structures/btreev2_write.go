@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"sync"
 
@@ -32,8 +33,9 @@ func writeUint64(buf []byte, value uint64, size int, endianness binary.ByteOrder
 
 // B-tree v2 constants.
 const (
-	BTreeV2HeaderSignature = "BTHD" // B-tree v2 header signature
-	BTreeV2LeafSignature   = "BTLF" // B-tree v2 leaf node signature
+	BTreeV2HeaderSignature   = "BTHD" // B-tree v2 header signature
+	BTreeV2LeafSignature     = "BTLF" // B-tree v2 leaf node signature
+	BTreeV2InternalSignature = "BTIN" // B-tree v2 internal node signature
 
 	// BTreeV2TypeLinkNameIndex indexes the names of dense links
 	// (H5B2_GRP_DENSE_NAME_ID, H5B2private.h:46).
@@ -190,22 +192,30 @@ type NameResolver func(rec IndexRecord) (string, error)
 // WritableBTreeV2 manages B-tree v2 construction for link name, attribute
 // name and attribute creation order indexes.
 //
-// MVP Limitations:
-//   - Single leaf node only (no internal nodes)
-//   - No splits (error if node size exceeded)
-//   - Maximum records = (nodeSize - overhead) / recordSize
+// The node tree is the single source of truth: leaves and internal nodes of
+// the layout the header describes (H5B2hdr.c), with per-node record and
+// subtree counts derived from the tree. Insertion follows the C library:
+// the root is split when full (H5B2__split_root), a full child is
+// redistributed with its siblings (H5B2__redistribute2/3) or split
+// (H5B2__split1) with the child located again after every structural change
+// (H5B2__insert_internal). Records are pointers into the nodes, so name
+// resolution and heap ID updates act on the canonical records.
 type WritableBTreeV2 struct {
 	header   *BTreeV2Header
-	leaf     *BTreeV2LeafNode
-	records  []IndexRecord
+	root     *bt2Node // nil for a tree loaded with an undefined root
 	nodeSize uint32
 
 	// resolve names records read from a file whose name is not known yet.
 	resolve NameResolver
 
-	// Addresses loaded from file (for RMW scenarios)
+	// addrSize is the address size the node layout uses: the superblock's
+	// offset size for a loaded tree, 8 (the largest HDF5 address size, hence
+	// the tightest node capacities) for a new tree.
+	addrSize uint8
+
+	// loadedHeaderAddress is the address of the header read by LoadFromFile;
+	// WriteAt rewrites the header there. Node addresses live on the nodes.
 	loadedHeaderAddress uint64
-	loadedLeafAddress   uint64
 
 	// lazyMu guards lazyState (the pointer and everything it points to). The
 	// rest of the tree belongs to the caller's goroutine, as everywhere in
@@ -265,20 +275,43 @@ func newWritableBTreeV2(nodeSize uint32, typ uint8) *WritableBTreeV2 {
 			NumRecordsRoot: 0,
 			TotalRecords:   0,
 		},
-		leaf: &BTreeV2LeafNode{
-			Signature: [4]byte{'B', 'T', 'L', 'F'},
-			Version:   0,
-			Type:      typ,
-			Records:   make([]IndexRecord, 0),
-		},
-		records:  make([]IndexRecord, 0),
+		root:     &bt2Node{depth: 0},
 		nodeSize: nodeSize,
+		addrSize: 8,
 	}
 }
 
 // Type returns the index type of the tree (5, 8 or 9).
 func (bt *WritableBTreeV2) Type() uint8 {
 	return bt.header.Type
+}
+
+// Depth returns the depth of the tree: 0 for a single leaf, 1 or more when
+// the root is an internal node. A loaded tree reports its header's depth.
+func (bt *WritableBTreeV2) Depth() uint16 {
+	return bt.header.Depth
+}
+
+// NeedsSplitForInsert reports whether inserting one more record would grow
+// the tree: split a full root leaf, or insert into a multi-level tree where a
+// node may split or redistribute. Production dense link storage uses it to
+// keep its single-leaf contract until multi-level link indexes are enabled
+// (TASK-133).
+func (bt *WritableBTreeV2) NeedsSplitForInsert() bool {
+	if bt.root == nil {
+		return false
+	}
+	if bt.root.depth > 0 {
+		return true
+	}
+	lay, err := bt.layout(0)
+	if err != nil {
+		return true
+	}
+	if err := lay.ensureDepth(int(bt.root.depth)); err != nil {
+		return true
+	}
+	return uint64(len(bt.root.records)) >= lay.info[bt.root.depth].splitNrec
 }
 
 // SetNameResolver sets how the names of records read from a file are found.
@@ -322,11 +355,7 @@ func (bt *WritableBTreeV2) InsertNameRecord(name string, heapID [8]byte, flags u
 		flags, corder = 0, 0
 	}
 
-	if len(bt.records) >= bt.calculateMaxRecords() {
-		return ErrBTreeNodeFull
-	}
-
-	record := IndexRecord{
+	record := &IndexRecord{
 		NameHash:      jenkinsHash(name),
 		HeapID:        heapID,
 		Flags:         flags,
@@ -334,13 +363,12 @@ func (bt *WritableBTreeV2) InsertNameRecord(name string, heapID [8]byte, flags u
 		name:          name,
 	}
 
-	pos, err := bt.namePosition(record.NameHash, name)
-	if err != nil {
+	// Reject a duplicate or an ordering error (a colliding hash without a
+	// name resolver) before the tree changes.
+	if err := bt.checkDuplicate(record); err != nil {
 		return err
 	}
-
-	bt.insertAt(pos, record)
-	return nil
+	return bt.insertTreeRecord(record)
 }
 
 // InsertCreationOrderRecord adds a record to an attribute creation order
@@ -350,143 +378,107 @@ func (bt *WritableBTreeV2) InsertCreationOrderRecord(heapID [8]byte, flags uint8
 	if bt.header.Type != BTreeV2TypeAttrCorderIndex {
 		return fmt.Errorf("%w: creation order record in index type %d", ErrInvalidBTreeType, bt.header.Type)
 	}
-	if len(bt.records) >= bt.calculateMaxRecords() {
-		return ErrBTreeNodeFull
-	}
 
-	pos := sort.Search(len(bt.records), func(i int) bool { return bt.records[i].CreationOrder >= corder })
-	if pos < len(bt.records) && bt.records[pos].CreationOrder == corder {
-		return fmt.Errorf("creation index %d already in the index", corder)
+	record := &IndexRecord{HeapID: heapID, Flags: flags, CreationOrder: corder}
+	if err := bt.checkDuplicate(record); err != nil {
+		return err
 	}
-
-	bt.insertAt(pos, IndexRecord{HeapID: heapID, Flags: flags, CreationOrder: corder})
-	return nil
+	return bt.insertTreeRecord(record)
 }
 
-// insertAt inserts record at pos and updates the counts.
-func (bt *WritableBTreeV2) insertAt(pos int, record IndexRecord) {
-	bt.records = append(bt.records, IndexRecord{})
-	copy(bt.records[pos+1:], bt.records[pos:])
-	bt.records[pos] = record
-	bt.header.TotalRecords++
-	bt.header.NumRecordsRoot++
-	bt.leaf.Records = bt.records
-}
-
-// recordName returns the name of record i, resolving and caching it when
+// resolveRecordName returns the name of rec, resolving and caching it when
 // it is not known yet. ok is false when it is unknown and no resolver is set.
-func (bt *WritableBTreeV2) recordName(i int) (name string, ok bool, err error) {
-	if bt.records[i].name != "" {
-		return bt.records[i].name, true, nil
+func (bt *WritableBTreeV2) resolveRecordName(rec *IndexRecord) (name string, ok bool, err error) {
+	if rec.name != "" {
+		return rec.name, true, nil
 	}
 	if bt.resolve == nil {
 		return "", false, nil
 	}
-	name, err = bt.resolve(bt.records[i])
+	name, err = bt.resolve(*rec)
 	if err != nil {
-		return "", false, fmt.Errorf("resolve name of index record %d: %w", i, err)
+		return "", false, fmt.Errorf("resolve name of index record: %w", err)
 	}
-	bt.records[i].name = name
+	rec.name = name
 	return name, true, nil
 }
 
-// namePosition returns where a record of hash and name belongs: after every
-// record that compares lower by hash, then by name. A record with the same
-// name is an error, as in H5B2_insert.
-func (bt *WritableBTreeV2) namePosition(hash uint32, name string) (int, error) {
-	pos := sort.Search(len(bt.records), func(i int) bool { return bt.records[i].NameHash >= hash })
-	for ; pos < len(bt.records) && bt.records[pos].NameHash == hash; pos++ {
-		other, ok, err := bt.recordName(pos)
-		if err != nil {
-			return 0, err
-		}
-		if !ok {
-			return 0, fmt.Errorf("cannot order %q: record %d has an equal hash and no known name", name, pos)
-		}
-		switch c := compareLinkNames(name, other); {
-		case c == 0:
-			return 0, fmt.Errorf("name %q already in the index", name)
-		case c < 0:
-			return pos, nil
-		}
-	}
-	return pos, nil
-}
-
-// findByName returns the index of the record of name, or -1.
+// findByName returns the record of name in a name index and whether it was
+// found.
 //
 // Records with an equal hash are told apart by name. A record read from a
 // file without a resolver is matched by hash alone when it is the only one
 // with that hash (the behavior before name resolution existed); with
 // several such records the name is ambiguous and is not found.
-func (bt *WritableBTreeV2) findByName(name string) (int, error) {
+func (bt *WritableBTreeV2) findByName(name string) (*IndexRecord, bool, error) {
 	if !bt.isNameIndex() {
-		return -1, fmt.Errorf("%w: name lookup in index type %d", ErrInvalidBTreeType, bt.header.Type)
+		return nil, false, fmt.Errorf("%w: name lookup in index type %d", ErrInvalidBTreeType, bt.header.Type)
 	}
+	ptrs := bt.recordPointers()
 	hash := jenkinsHash(name)
-	start := sort.Search(len(bt.records), func(i int) bool { return bt.records[i].NameHash >= hash })
+	start := sort.Search(len(ptrs), func(i int) bool { return ptrs[i].NameHash >= hash })
 
-	// The records are sorted by hash, but a tree loaded from a file may not
+	// The records are in hash order, but a tree loaded from a file may not
 	// be; fall back to a scan for hash-unsorted legacy data.
-	candidates := make([]int, 0, 1)
-	for i := start; i < len(bt.records) && bt.records[i].NameHash == hash; i++ {
-		candidates = append(candidates, i)
+	candidates := make([]*IndexRecord, 0, 1)
+	for i := start; i < len(ptrs) && ptrs[i].NameHash == hash; i++ {
+		candidates = append(candidates, ptrs[i])
 	}
 	if len(candidates) == 0 {
-		for i := range bt.records {
-			if bt.records[i].NameHash == hash {
-				candidates = append(candidates, i)
+		for _, rec := range ptrs {
+			if rec.NameHash == hash {
+				candidates = append(candidates, rec)
 			}
 		}
 	}
 
-	unknown := -1
+	var unknown *IndexRecord
 	unknownCount := 0
-	for _, i := range candidates {
-		other, ok, err := bt.recordName(i)
+	for _, rec := range candidates {
+		other, ok, err := bt.resolveRecordName(rec)
 		if err != nil {
-			return -1, err
+			return nil, false, err
 		}
 		if !ok {
-			unknown = i
+			unknown = rec
 			unknownCount++
 			continue
 		}
 		if other == name {
-			return i, nil
+			return rec, true, nil
 		}
 	}
 	if unknownCount == 1 {
-		return unknown, nil
+		return unknown, true, nil
 	}
-	return -1, nil
+	return nil, false, nil
 }
 
 // HasKey checks if a name exists in a name index.
 func (bt *WritableBTreeV2) HasKey(name string) bool {
-	i, err := bt.findByName(name)
-	return err == nil && i >= 0
+	_, found, err := bt.findByName(name)
+	return err == nil && found
 }
 
 // FindRecord returns the record of name in a name index.
 func (bt *WritableBTreeV2) FindRecord(name string) (IndexRecord, bool, error) {
-	i, err := bt.findByName(name)
-	if err != nil || i < 0 {
+	rec, found, err := bt.findByName(name)
+	if err != nil || !found {
 		return IndexRecord{}, false, err
 	}
-	return bt.records[i], true, nil
+	return *rec, true, nil
 }
 
 // SearchRecord searches for a record by name and returns its 8-byte heap ID.
 //
 // Reference: H5Adense.c - H5A__dense_write() searches B-tree by name.
 func (bt *WritableBTreeV2) SearchRecord(name string) ([]byte, bool) {
-	i, err := bt.findByName(name)
-	if err != nil || i < 0 {
+	rec, found, err := bt.findByName(name)
+	if err != nil || !found {
 		return nil, false
 	}
 	heapID := make([]byte, 8)
-	copy(heapID, bt.records[i].HeapID[:])
+	copy(heapID, rec.HeapID[:])
 	return heapID, true
 }
 
@@ -494,63 +486,74 @@ func (bt *WritableBTreeV2) SearchRecord(name string) ([]byte, bool) {
 //
 // Reference: H5Adense.c - H5A__dense_write() updates B-tree when size changes.
 func (bt *WritableBTreeV2) UpdateRecord(name string, newHeapID uint64) error {
-	i, err := bt.findByName(name)
+	rec, found, err := bt.findByName(name)
 	if err != nil {
 		return err
 	}
-	if i < 0 {
+	if !found {
 		return fmt.Errorf("record not found for name: %s", name)
 	}
 
-	binary.LittleEndian.PutUint64(bt.records[i].HeapID[:], newHeapID)
+	binary.LittleEndian.PutUint64(rec.HeapID[:], newHeapID)
 	if bt.header.Type == BTreeV2TypeLinkNameIndex {
-		bt.records[i].HeapID[linkHeapIDLen] = 0
+		rec.HeapID[linkHeapIDLen] = 0
 	}
-	bt.leaf.Records = bt.records
 	return nil
 }
 
 // UpdateCreationOrderRecord sets the heap ID of the record of corder in a
 // creation order index (type 9).
 func (bt *WritableBTreeV2) UpdateCreationOrderRecord(corder uint32, heapID [8]byte) error {
-	i, err := bt.findByCreationOrder(corder)
+	rec, err := bt.findByCreationOrder(corder)
 	if err != nil {
 		return err
 	}
-	bt.records[i].HeapID = heapID
-	bt.leaf.Records = bt.records
+	rec.HeapID = heapID
 	return nil
 }
 
 // DeleteCreationOrderRecord removes the record of corder from a creation
-// order index (type 9).
+// order index (type 9). Deleting from a multi-level tree is refused with
+// utils.ErrNotSupported before anything changes.
 func (bt *WritableBTreeV2) DeleteCreationOrderRecord(corder uint32) error {
-	i, err := bt.findByCreationOrder(corder)
+	if bt.root != nil && bt.root.depth > 0 {
+		return fmt.Errorf("%w: deleting from a multi-level B-tree", utils.ErrNotSupported)
+	}
+	rec, err := bt.findByCreationOrder(corder)
 	if err != nil {
 		return err
 	}
-	bt.removeAt(i)
-	return nil
+	return bt.deleteLeafRecord(rec)
 }
 
-func (bt *WritableBTreeV2) findByCreationOrder(corder uint32) (int, error) {
+func (bt *WritableBTreeV2) findByCreationOrder(corder uint32) (*IndexRecord, error) {
 	if bt.header.Type != BTreeV2TypeAttrCorderIndex {
-		return 0, fmt.Errorf("%w: creation order lookup in index type %d", ErrInvalidBTreeType, bt.header.Type)
+		return nil, fmt.Errorf("%w: creation order lookup in index type %d", ErrInvalidBTreeType, bt.header.Type)
 	}
-	for i := range bt.records {
-		if bt.records[i].CreationOrder == corder {
-			return i, nil
+	for _, rec := range bt.recordPointers() {
+		if rec.CreationOrder == corder {
+			return rec, nil
 		}
 	}
-	return 0, fmt.Errorf("creation index %d not in the index", corder)
+	return nil, fmt.Errorf("creation index %d not in the index", corder)
 }
 
-// removeAt removes record i and updates the counts.
-func (bt *WritableBTreeV2) removeAt(i int) {
-	bt.records = append(bt.records[:i], bt.records[i+1:]...)
-	bt.leaf.Records = bt.records
-	bt.header.TotalRecords--
-	bt.header.NumRecordsRoot--
+// deleteLeafRecord removes target from a single-leaf tree (depth 0). A
+// multi-level tree is refused with utils.ErrNotSupported before any change:
+// deleting there needs the merge and redistribution logic of
+// H5B2__remove_internal/H5B2__remove_leaf.
+func (bt *WritableBTreeV2) deleteLeafRecord(target *IndexRecord) error {
+	if bt.root == nil || bt.root.depth > 0 {
+		return fmt.Errorf("%w: deleting from a multi-level B-tree", utils.ErrNotSupported)
+	}
+	for i, rec := range bt.root.records {
+		if rec == target {
+			bt.root.records = slices.Delete(bt.root.records, i, i+1)
+			bt.syncHeaderFromRoot()
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: record to delete is not in the leaf", utils.ErrCorrupt)
 }
 
 // MigrateToAttributeNameIndex turns an attribute name index that v0.14.2
@@ -569,25 +572,29 @@ func (bt *WritableBTreeV2) MigrateToAttributeNameIndex() error {
 	if bt.resolve == nil {
 		return errors.New("migrate attribute name index: no name resolver")
 	}
+	if bt.root != nil && bt.root.depth != 0 {
+		return fmt.Errorf("%w: migrating an attribute name index of depth %d", utils.ErrNotSupported, bt.root.depth)
+	}
+	oldRecords := bt.recordPointers()
 	maxRecords := int((bt.nodeSize - leafOverhead) / attrNameRecordSize)
-	if len(bt.records) > maxRecords {
+	if len(oldRecords) > maxRecords {
 		return fmt.Errorf("%w: %d attribute records do not fit a %d-byte node as type 8",
-			ErrBTreeNodeFull, len(bt.records), bt.nodeSize)
+			ErrBTreeNodeFull, len(oldRecords), bt.nodeSize)
 	}
 
-	migrated := make([]IndexRecord, len(bt.records))
-	for i := range bt.records {
-		name, _, err := bt.recordName(i)
+	migrated := make([]*IndexRecord, len(oldRecords))
+	for i, old := range oldRecords {
+		name, _, err := bt.resolveRecordName(old)
 		if err != nil {
 			return err
 		}
-		rec := bt.records[i]
+		rec := *old
 		rec.HeapID[linkHeapIDLen] = 0
 		rec.Flags = 0
 		rec.CreationOrder = CreationOrderUntracked
 		rec.NameHash = jenkinsHash(name)
 		rec.name = name
-		migrated[i] = rec
+		migrated[i] = &rec
 	}
 	sort.SliceStable(migrated, func(a, b int) bool {
 		if migrated[a].NameHash != migrated[b].NameHash {
@@ -601,11 +608,18 @@ func (bt *WritableBTreeV2) MigrateToAttributeNameIndex() error {
 		}
 	}
 
+	oldRoot := bt.root
+	newRoot := &bt2Node{depth: 0, records: migrated}
+	if oldRoot != nil {
+		// The old leaf was allocated with the full node size, so the larger
+		// type-8 records are written in place at its address.
+		newRoot.addr = oldRoot.addr
+		newRoot.addressed = oldRoot.addressed
+	}
 	bt.header.Type = BTreeV2TypeAttrNameIndex
 	bt.header.RecordSize = attrNameRecordSize
-	bt.leaf.Type = BTreeV2TypeAttrNameIndex
-	bt.records = migrated
-	bt.leaf.Records = bt.records
+	bt.root = newRoot
+	bt.syncHeaderFromRoot()
 	return nil
 }
 
@@ -620,11 +634,29 @@ func (bt *WritableBTreeV2) DeleteRecord(name string) error {
 	return bt.DeleteRecordWithRebalancing(name)
 }
 
+// readUint64 reads a uint64 value from buffer with specified size and endianness.
+// This is the counterpart to writeUint64 for decoding.
+func readUint64(buf []byte, size int, endianness binary.ByteOrder) uint64 {
+	switch size {
+	case 1:
+		return uint64(buf[0])
+	case 2:
+		return uint64(endianness.Uint16(buf[:2]))
+	case 4:
+		return uint64(endianness.Uint32(buf[:4]))
+	case 8:
+		return endianness.Uint64(buf[:8])
+	default:
+		return 0
+	}
+}
+
 // WriteToFile writes B-tree v2 to file and returns header address.
 //
-// Writes:
-//  1. Leaf node at allocated address
-//  2. Header at allocated address (with leaf address)
+// Every node of the tree is allocated at its full node size and written with
+// its children first, the root last, and then the header is allocated and
+// written after the tree. Nodes that a loaded tree already had get fresh
+// addresses: WriteToFile writes a new copy of the tree.
 //
 // Returns:
 //   - uint64: header address (store this in Link Info Message)
@@ -633,111 +665,169 @@ func (bt *WritableBTreeV2) WriteToFile(writer Writer, allocator Allocator, sb *c
 	if writer == nil || allocator == nil || sb == nil {
 		return 0, errors.New("writer, allocator, or superblock is nil")
 	}
-
-	// Calculate leaf node size
-	// IMPORTANT: For RMW (Read-Modify-Write), allocate FULL node size,
-	// not just current content size. This allows leaf to grow without relocation.
-	// We'll only write actual data, but reserve full node size for future growth.
-	leafSize := uint64(bt.nodeSize) // Allocate FULL node size
-
-	// Allocate space for leaf node
-	leafAddr, err := allocator.Allocate(leafSize)
+	if bt.root == nil {
+		bt.root = &bt2Node{depth: 0}
+	}
+	lay, err := bt.layout(int(sb.OffsetSize))
 	if err != nil {
-		return 0, fmt.Errorf("failed to allocate leaf node: %w", err)
+		return 0, fmt.Errorf("failed to compute B-tree node layout: %w", err)
 	}
+	if err := lay.ensureDepth(int(bt.root.depth)); err != nil {
+		return 0, fmt.Errorf("failed to compute B-tree node layout: %w", err)
+	}
+	bt.syncHeaderFromRoot()
 
-	// Encode leaf node
-	leafData, err := bt.encodeLeafNode(sb)
+	// Allocate, encode, then write the nodes children first (a single leaf
+	// goes first, as before), the header last.
+	nodes := bt2NodesPostOrder(bt.root)
+	if err := bt.allocateBT2Nodes(nodes, allocator); err != nil {
+		return 0, err
+	}
+	bt.header.RootNodeAddr = bt.root.addr
+	images, err := bt.encodeBT2Nodes(lay, sb, nodes)
 	if err != nil {
-		return 0, fmt.Errorf("failed to encode leaf node: %w", err)
+		return 0, err
+	}
+	if err := bt.writeBT2Nodes(writer, nodes, images); err != nil {
+		return 0, err
 	}
 
-	// Write leaf node
-	if err := writer.WriteAtAddress(leafData, leafAddr); err != nil {
-		return 0, fmt.Errorf("failed to write leaf node: %w", err)
-	}
-
-	// Calculate header size
 	headerSize := bt.calculateHeaderSize(sb)
-
-	// Allocate space for header
 	headerAddr, err := allocator.Allocate(headerSize)
 	if err != nil {
 		return 0, fmt.Errorf("failed to allocate header: %w", err)
 	}
-
-	// Set root node address in header
-	bt.header.RootNodeAddr = leafAddr
-
-	// Encode header
 	headerData, err := bt.encodeHeader(sb)
 	if err != nil {
 		return 0, fmt.Errorf("failed to encode header: %w", err)
 	}
-
-	// Write header
 	if err := writer.WriteAtAddress(headerData, headerAddr); err != nil {
 		return 0, fmt.Errorf("failed to write header: %w", err)
 	}
-
 	return headerAddr, nil
 }
 
-// WriteAt writes B-tree v2 in-place at previously loaded addresses.
-//
-// This method is used for Read-Modify-Write (RMW) scenarios:
-// - B-tree was loaded via LoadFromFile()
-// - New records were inserted
-// - Write back to same addresses
-//
-// The leaf fits in place: its node was allocated with the full node size
-// (WriteToFile here, H5B2__create_leaf in C), and inserts are capped at the
-// records that fit a node.
-//
-// Parameters:
-//   - writer: File writer (must implement Writer interface)
-//   - sb: Superblock for field sizes
+// WriteAt writes B-tree v2 in place at the addresses where its nodes were
+// loaded (WriteAt(writer, allocator, sb), the parameter order of
+// WriteToFile). Nodes created by splits since the load have no address yet
+// and are allocated from allocator at their full node size; existing nodes
+// are rewritten at their addresses. All new nodes are allocated and every
+// node image is encoded before the first byte is written; new nodes are
+// written first, the existing nodes after them, and the header last, so a
+// failure never publishes a header that points at unwritten nodes.
 //
 // Returns:
 //   - error: if write fails or B-tree was not loaded from file
-//
-// Reference: Same as WriteToFile, but uses stored addresses.
-func (bt *WritableBTreeV2) WriteAt(writer Writer, sb *core.Superblock) error {
-	if writer == nil || sb == nil {
-		return errors.New("writer or superblock is nil")
+func (bt *WritableBTreeV2) WriteAt(writer Writer, allocator Allocator, sb *core.Superblock) error {
+	if writer == nil || sb == nil || allocator == nil {
+		return errors.New("writer, superblock, or allocator is nil")
 	}
-
-	// Verify this B-tree was loaded from file
 	if bt.loadedHeaderAddress == 0 {
 		return errors.New("cannot use WriteAt: B-tree not loaded from file (use WriteToFile for new B-trees)")
 	}
-
-	// Encode leaf node
-	leafData, err := bt.encodeLeafNode(sb)
+	lay, err := bt.layout(int(sb.OffsetSize))
 	if err != nil {
-		return fmt.Errorf("failed to encode leaf node: %w", err)
+		return fmt.Errorf("failed to compute B-tree node layout: %w", err)
+	}
+	bt.syncHeaderFromRoot()
+
+	newNodes, existingNodes := bt2SplitUnaddressed(bt.root)
+	if err := bt.allocateBT2Nodes(newNodes, allocator); err != nil {
+		return err
+	}
+	if bt.root != nil {
+		bt.header.RootNodeAddr = bt.root.addr
+	}
+	// Encode every node before the first write; new nodes go first, the
+	// existing nodes after them, the header last.
+	nodes := make([]*bt2Node, 0, len(newNodes)+len(existingNodes))
+	nodes = append(nodes, newNodes...)
+	nodes = append(nodes, existingNodes...)
+	images, err := bt.encodeBT2Nodes(lay, sb, nodes)
+	if err != nil {
+		return err
+	}
+	if err := bt.writeBT2Nodes(writer, nodes, images); err != nil {
+		return err
 	}
 
-	// Write leaf node at loaded address
-	if err := writer.WriteAtAddress(leafData, bt.loadedLeafAddress); err != nil {
-		return fmt.Errorf("failed to write leaf node at 0x%X: %w", bt.loadedLeafAddress, err)
-	}
-
-	// Update header with leaf address (in case it was cleared)
-	bt.header.RootNodeAddr = bt.loadedLeafAddress
-
-	// Encode header
 	headerData, err := bt.encodeHeader(sb)
 	if err != nil {
 		return fmt.Errorf("failed to encode header: %w", err)
 	}
-
-	// Write header at loaded address
 	if err := writer.WriteAtAddress(headerData, bt.loadedHeaderAddress); err != nil {
 		return fmt.Errorf("failed to write header at 0x%X: %w", bt.loadedHeaderAddress, err)
 	}
-
 	return nil
+}
+
+// bt2SplitUnaddressed splits the post-order node list of root into the nodes
+// that have no file address yet (created by splits since the load) and those
+// that already have one.
+func bt2SplitUnaddressed(root *bt2Node) (newNodes, existingNodes []*bt2Node) {
+	if root == nil {
+		return nil, nil
+	}
+	for _, n := range bt2NodesPostOrder(root) {
+		if n.addressed {
+			existingNodes = append(existingNodes, n)
+		} else {
+			newNodes = append(newNodes, n)
+		}
+	}
+	return newNodes, existingNodes
+}
+
+// allocateBT2Nodes allocates a file address for every node at the tree's
+// full node size and marks it addressed.
+func (bt *WritableBTreeV2) allocateBT2Nodes(nodes []*bt2Node, allocator Allocator) error {
+	for _, n := range nodes {
+		addr, err := allocator.Allocate(uint64(bt.nodeSize))
+		if err != nil {
+			return fmt.Errorf("failed to allocate B-tree node: %w", err)
+		}
+		n.addr = addr
+		n.addressed = true
+	}
+	return nil
+}
+
+// encodeBT2Nodes encodes the image of every node, in order.
+func (bt *WritableBTreeV2) encodeBT2Nodes(lay *bt2Layout, sb *core.Superblock, nodes []*bt2Node) ([][]byte, error) {
+	images := make([][]byte, len(nodes))
+	for i, n := range nodes {
+		img, err := bt.encodeNode(n, lay, sb)
+		if err != nil {
+			return nil, fmt.Errorf("failed to encode B-tree node: %w", err)
+		}
+		images[i] = img
+	}
+	return images, nil
+}
+
+// writeBT2Nodes writes the image of every node at its address, in order.
+func (bt *WritableBTreeV2) writeBT2Nodes(writer Writer, nodes []*bt2Node, images [][]byte) error {
+	for i, n := range nodes {
+		if err := writer.WriteAtAddress(images[i], n.addr); err != nil {
+			return fmt.Errorf("failed to write B-tree node at 0x%X: %w", n.addr, err)
+		}
+	}
+	return nil
+}
+
+// bt2NodesPostOrder returns the nodes below root children-first, the root
+// last: an internal node image carries the addresses of its children.
+func bt2NodesPostOrder(root *bt2Node) []*bt2Node {
+	var out []*bt2Node
+	var walk func(n *bt2Node)
+	walk = func(n *bt2Node) {
+		for _, child := range n.children {
+			walk(child)
+		}
+		out = append(out, n)
+	}
+	walk(root)
+	return out
 }
 
 // encodeHeader encodes B-tree v2 header for writing.
@@ -790,15 +880,26 @@ func (bt *WritableBTreeV2) encodeHeader(sb *core.Superblock) ([]byte, error) {
 	binary.LittleEndian.PutUint16(buf[offset:], bt.header.NumRecordsRoot)
 	offset += 2
 
-	// Total Records (8 bytes)
-	binary.LittleEndian.PutUint64(buf[offset:], bt.header.TotalRecords)
-	offset += 8
+	// Total Records (superblock length size, H5F_ENCODE_LENGTH)
+	lengthSize := headerLengthSize(sb)
+	writeUint64(buf[offset:], bt.header.TotalRecords, lengthSize, binary.LittleEndian)
+	offset += lengthSize
 
 	// Checksum (Jenkins lookup3, 4 bytes)
 	checksum := core.JenkinsChecksum(buf[:offset])
 	binary.LittleEndian.PutUint32(buf[offset:], checksum)
 
 	return buf, nil
+}
+
+// headerLengthSize is the size of the total-records field of a B-tree v2
+// header: the superblock's length size (H5B2cache.c:386 H5F_ENCODE_LENGTH);
+// 8 when a test superblock leaves it unset.
+func headerLengthSize(sb *core.Superblock) int {
+	if sb.LengthSize == 0 {
+		return 8
+	}
+	return int(sb.LengthSize)
 }
 
 // encodeRecord encodes rec in the layout of index type typ into buf.
@@ -842,7 +943,8 @@ func decodeRecord(buf []byte, typ uint8) IndexRecord {
 	return rec
 }
 
-// encodeLeafNode encodes B-tree v2 leaf node for writing.
+// encodeLeafNode encodes the root leaf of a single-leaf B-tree as its full
+// node-size image.
 //
 // Format (from H5B2cache.c - H5B2__leaf_serialize):
 //   - Signature: "BTLF" (4 bytes)
@@ -850,44 +952,19 @@ func decodeRecord(buf []byte, typ uint8) IndexRecord {
 //   - Type: same as the header (1 byte)
 //   - Records: numRecords records of the type's layout
 //   - Checksum: lookup3 (4 bytes)
-//
-//nolint:unparam // error reserved for future validation/compression features
 func (bt *WritableBTreeV2) encodeLeafNode(sb *core.Superblock) ([]byte, error) {
-	// The image is the whole node, zero after the checksum, as
-	// H5B2__cache_leaf_serialize writes it (H5B2cache.c, "Clear rest of leaf
-	// node"). The node is allocated at its full size (WriteToFile); writing
-	// only the used bytes left the file short of its end-of-file address
-	// when the leaf was the last block, and the C library refuses such a file.
-	size := bt.calculateLeafSize(sb)
-	if node := uint64(bt.nodeSize); node > size {
-		size = node
+	if bt.root != nil && bt.root.depth != 0 {
+		return nil, fmt.Errorf("v2 B-tree root is an internal node at depth %d, not a leaf", bt.root.depth)
 	}
-	buf := make([]byte, size)
-	offset := 0
-
-	// Signature (4 bytes)
-	copy(buf[offset:], bt.leaf.Signature[:])
-	offset += 4
-
-	// Version (1 byte)
-	buf[offset] = bt.leaf.Version
-	offset++
-
-	// Type (1 byte)
-	buf[offset] = bt.leaf.Type
-	offset++
-
-	recSize := bt.recordSize()
-	for i := range bt.leaf.Records {
-		encodeRecord(buf[offset:offset+recSize], bt.header.Type, &bt.leaf.Records[i])
-		offset += recSize
+	node := bt.root
+	if node == nil {
+		node = &bt2Node{depth: 0}
 	}
-
-	// Checksum (Jenkins lookup3, 4 bytes)
-	checksum := core.JenkinsChecksum(buf[:offset])
-	binary.LittleEndian.PutUint32(buf[offset:], checksum)
-
-	return buf, nil
+	lay, err := bt.layout(int(sb.OffsetSize))
+	if err != nil {
+		return nil, err
+	}
+	return bt.encodeNode(node, lay, sb)
 }
 
 // recordSize returns the record size of the tree's type.
@@ -898,14 +975,19 @@ func (bt *WritableBTreeV2) recordSize() int {
 
 // calculateHeaderSize calculates the size of the B-tree v2 header.
 func (bt *WritableBTreeV2) calculateHeaderSize(sb *core.Superblock) uint64 {
-	return uint64(4 + 1 + 1 + 4 + 2 + 2 + 1 + 1 + int(sb.OffsetSize) + 2 + 8 + 4)
+	return 4 + 1 + 1 + 4 + 2 + 2 + 1 + 1 + uint64(sb.OffsetSize) + 2 + bt2Count64(headerLengthSize(sb)) + 4
 	// Signature + Version + Type + NodeSize + RecordSize + Depth +
 	// SplitPercent + MergePercent + RootNodeAddr + NumRecordsRoot + TotalRecords + Checksum
 }
 
-// calculateLeafSize calculates the size of the leaf node.
+// calculateLeafSize calculates the used size of the root leaf (the image is
+// the full node size, zero after the checksum).
 func (bt *WritableBTreeV2) calculateLeafSize(_ *core.Superblock) uint64 {
-	return uint64(leafOverhead + len(bt.leaf.Records)*bt.recordSize()) //nolint:gosec // G115: lengths are non-negative
+	n := 0
+	if bt.root != nil && bt.root.depth == 0 {
+		n = len(bt.root.records)
+	}
+	return uint64(leafOverhead + n*bt.recordSize()) //nolint:gosec // G115: lengths are non-negative
 }
 
 // calculateMaxRecords calculates maximum records for a single leaf node.
@@ -970,46 +1052,15 @@ const (
 	maxBTreeV2NodeSize = 16 << 20
 )
 
-// checkLeafNodeInFile refuses a header whose leaf node would not lie in the
-// file at its full size. The leaf is rewritten in place as a whole node
-// (encodeLeafNode), and the C library reads it at node_size and refuses a
-// read past the end of the file (H5B2__cache_leaf_get_initial_load_size,
-// H5F_block_read). The size is also capped: C's own version 2 B-trees use
-// nodes of a few KiB, and the cap bounds the image built in memory even
-// inside a large file (a deviation from C, which has no cap).
-func checkLeafNodeInFile(r io.ReaderAt, header *BTreeV2Header) error {
-	if header.NodeSize > maxBTreeV2NodeSize {
-		return fmt.Errorf("%w: B-tree node size %d, more than %d", utils.ErrCorrupt, header.NodeSize, maxBTreeV2NodeSize)
-	}
-	if header.RootNodeAddr == undefinedBTreeV2Addr {
-		return nil
-	}
-	size, ok := utils.ReaderSize(r)
-	if ok && (header.RootNodeAddr > size || uint64(header.NodeSize) > size-header.RootNodeAddr) {
-		return fmt.Errorf("%w: B-tree leaf node of %d bytes at 0x%X passes the end of the file at %d",
-			utils.ErrCorrupt, header.NodeSize, header.RootNodeAddr, size)
-	}
-	return nil
-}
-
-// LoadFromFile loads an existing B-tree v2 from file.
+// LoadFromFile loads an existing B-tree v2 of any depth from file for
+// read-modify-write: the header and every node of the tree (leaves and
+// internal nodes) are read and validated by core.ReadBT2Tree (the same
+// checks the reader's walk applies), then checked against the writer's
+// policies and kept with their file addresses, so that new records can be
+// inserted (redistributing and splitting nodes as needed) and written back
+// with WriteAt.
 //
-// This implements read-modify-write (RMW) support:
-// 1. Read header and leaf from file
-// 2. Populate internal structures
-// 3. Ready for new record insertion
-//
-// Parameters:
-//   - r: Reader to read from (io.ReaderAt)
-//   - headerAddr: Address of B-tree v2 header
-//   - sb: Superblock for offset/length sizes
-//
-// Returns:
-//   - error if read fails or validation fails
-//
-// MVP Limitations:
-//   - Single leaf node only (no internal nodes)
-//   - Index types 5, 8 and 9 only
+// Index types 5, 8 and 9 are supported.
 func (bt *WritableBTreeV2) LoadFromFile(r io.ReaderAt, headerAddr uint64, sb *core.Superblock) error {
 	if r == nil {
 		return fmt.Errorf("reader is nil")
@@ -1017,256 +1068,28 @@ func (bt *WritableBTreeV2) LoadFromFile(r io.ReaderAt, headerAddr uint64, sb *co
 	if sb == nil {
 		return fmt.Errorf("superblock is nil")
 	}
-
-	// 1. Read and decode header
-	header, err := readBTreeV2Header(r, headerAddr, sb)
+	tree, err := core.ReadBT2Tree(r, sb, headerAddr,
+		BTreeV2TypeLinkNameIndex, BTreeV2TypeAttrNameIndex, BTreeV2TypeAttrCorderIndex)
 	if err != nil {
-		return fmt.Errorf("failed to read B-tree header: %w", err)
-	}
-
-	// 2. Validate header
-	recSize, known := recordSizeOf(header.Type)
-	if !known {
-		return fmt.Errorf("%w: got %d, want %d, %d or %d", ErrInvalidBTreeType, header.Type,
-			BTreeV2TypeLinkNameIndex, BTreeV2TypeAttrNameIndex, BTreeV2TypeAttrCorderIndex)
-	}
-	if int(header.RecordSize) != recSize {
-		return fmt.Errorf("%w: B-tree type %d record size %d, want %d", utils.ErrCorrupt,
-			header.Type, header.RecordSize, recSize)
-	}
-
-	if header.Depth != 0 {
-		return fmt.Errorf("%w: only single-leaf B-trees are supported (depth 0), got depth %d",
-			utils.ErrNotSupported, header.Depth)
-	}
-
-	// A single leaf holds every record and fits its node (H5B2hdr.c
-	// H5B2__hdr_init: node_info[0].max_nrec from the node size).
-	if header.NodeSize <= leafOverhead ||
-		uint64(header.NumRecordsRoot) > uint64(header.NodeSize-leafOverhead)/uint64(header.RecordSize) ||
-		header.TotalRecords != uint64(header.NumRecordsRoot) {
-		return fmt.Errorf("%w: B-tree leaf of %d records (total %d) in a %d-byte node", utils.ErrCorrupt,
-			header.NumRecordsRoot, header.TotalRecords, header.NodeSize)
-	}
-
-	if err := checkLeafNodeInFile(r, header); err != nil {
 		return err
 	}
-
-	// 3. Store loaded addresses for WriteAt() support (RMW)
-	bt.loadedHeaderAddress = headerAddr
-	bt.loadedLeafAddress = header.RootNodeAddr
-
-	// 4. Store header
-	bt.header = header
-	bt.nodeSize = header.NodeSize
-
-	// 5. Read and decode leaf node (if not empty)
-	if header.NumRecordsRoot > 0 {
-		leaf, records, err := readBTreeV2LeafNode(r, header.RootNodeAddr, int(header.NumRecordsRoot), header.Type, sb)
-		if err != nil {
-			return fmt.Errorf("failed to read leaf node: %w", err)
-		}
-
-		bt.leaf = leaf
-		bt.records = records
-	} else {
-		// Empty tree
-		bt.leaf = &BTreeV2LeafNode{
-			Signature: [4]byte{'B', 'T', 'L', 'F'},
-			Version:   0,
-			Type:      header.Type,
-			Records:   make([]IndexRecord, 0),
-		}
-		bt.records = make([]IndexRecord, 0)
+	if err := bt.loadFromCoreTree(tree, r, sb); err != nil {
+		return err
 	}
-
+	bt.loadedHeaderAddress = headerAddr
 	return nil
 }
 
-// readBTreeV2Header reads B-tree v2 header from file.
-//
-// Format (from H5B2cache.c - H5B2__hdr_deserialize): see BTreeV2Header.
-func readBTreeV2Header(r io.ReaderAt, address uint64, sb *core.Superblock) (*BTreeV2Header, error) {
-	// Calculate header size
-	size := 4 + 1 + 1 + 4 + 2 + 2 + 1 + 1 + int(sb.OffsetSize) + 2 + 8 + 4
-
-	// Read header data
-	buf := make([]byte, size)
-	//nolint:gosec // G115: address conversion, valid for file I/O
-	n, err := r.ReadAt(buf, int64(address))
-	if err != nil && err != io.EOF {
-		return nil, fmt.Errorf("failed to read header at 0x%X: %w", address, err)
-	}
-	if n < size {
-		return nil, fmt.Errorf("incomplete header read: got %d bytes, want %d", n, size)
-	}
-
-	offset := 0
-
-	// Signature (4 bytes)
-	var signature [4]byte
-	copy(signature[:], buf[offset:offset+4])
-	if string(signature[:]) != BTreeV2HeaderSignature {
-		return nil, fmt.Errorf("invalid B-tree header signature: got %q, want %q", signature, BTreeV2HeaderSignature)
-	}
-	offset += 4
-
-	// Version (1 byte)
-	version := buf[offset]
-	if version != 0 {
-		return nil, fmt.Errorf("unsupported B-tree version: %d", version)
-	}
-	offset++
-
-	// Type (1 byte)
-	btreeType := buf[offset]
-	offset++
-
-	// Node Size (4 bytes)
-	nodeSize := binary.LittleEndian.Uint32(buf[offset : offset+4])
-	offset += 4
-
-	// Record Size (2 bytes)
-	recordSize := binary.LittleEndian.Uint16(buf[offset : offset+2])
-	offset += 2
-
-	// Depth (2 bytes)
-	depth := binary.LittleEndian.Uint16(buf[offset : offset+2])
-	offset += 2
-
-	// Split Percent (1 byte)
-	splitPercent := buf[offset]
-	offset++
-
-	// Merge Percent (1 byte)
-	mergePercent := buf[offset]
-	offset++
-
-	// Root Node Address (offsetSize bytes)
-	rootNodeAddr := readUint64(buf[offset:offset+int(sb.OffsetSize)], int(sb.OffsetSize), sb.Endianness)
-	offset += int(sb.OffsetSize)
-
-	// Number of Records in Root (2 bytes)
-	numRecordsRoot := binary.LittleEndian.Uint16(buf[offset : offset+2])
-	offset += 2
-
-	// Total Records (8 bytes)
-	totalRecords := binary.LittleEndian.Uint64(buf[offset : offset+8])
-	offset += 8
-
-	// Checksum (Jenkins lookup3, 4 bytes)
-	storedChecksum := binary.LittleEndian.Uint32(buf[offset : offset+4])
-	expectedChecksum := core.JenkinsChecksum(buf[:offset])
-	if storedChecksum != expectedChecksum {
-		return nil, fmt.Errorf("b-tree header checksum mismatch: got 0x%X, want 0x%X", storedChecksum, expectedChecksum)
-	}
-
-	return &BTreeV2Header{
-		Signature:      signature,
-		Version:        version,
-		Type:           btreeType,
-		NodeSize:       nodeSize,
-		RecordSize:     recordSize,
-		Depth:          depth,
-		SplitPercent:   splitPercent,
-		MergePercent:   mergePercent,
-		RootNodeAddr:   rootNodeAddr,
-		NumRecordsRoot: numRecordsRoot,
-		TotalRecords:   totalRecords,
-	}, nil
-}
-
-// readBTreeV2LeafNode reads B-tree v2 leaf node of index type typ from file.
-//
-// Format (from H5B2cache.c - H5B2__leaf_deserialize): see BTreeV2LeafNode.
-func readBTreeV2LeafNode(r io.ReaderAt, address uint64, numRecords int, typ uint8,
-	_ *core.Superblock) (*BTreeV2LeafNode, []IndexRecord, error) {
-	recSize, known := recordSizeOf(typ)
-	if !known {
-		return nil, nil, fmt.Errorf("%w: B-tree type %d", ErrInvalidBTreeType, typ)
-	}
-	size := leafOverhead + numRecords*recSize
-
-	// Read leaf data
-	buf := make([]byte, size)
-	//nolint:gosec // G115: address conversion, valid for file I/O
-	n, err := r.ReadAt(buf, int64(address))
-	if err != nil && err != io.EOF {
-		return nil, nil, fmt.Errorf("failed to read leaf at 0x%X: %w", address, err)
-	}
-	if n < size {
-		return nil, nil, fmt.Errorf("incomplete leaf read: got %d bytes, want %d", n, size)
-	}
-
-	offset := 0
-
-	// Signature (4 bytes)
-	var signature [4]byte
-	copy(signature[:], buf[offset:offset+4])
-	if string(signature[:]) != BTreeV2LeafSignature {
-		return nil, nil, fmt.Errorf("invalid B-tree leaf signature: got %q, want %q", signature, BTreeV2LeafSignature)
-	}
-	offset += 4
-
-	// Version (1 byte)
-	version := buf[offset]
-	if version != 0 {
-		return nil, nil, fmt.Errorf("unsupported B-tree leaf version: %d", version)
-	}
-	offset++
-
-	// Type (1 byte): H5B2__cache_leaf_deserialize checks it against the header.
-	leafType := buf[offset]
-	if leafType != typ {
-		return nil, nil, fmt.Errorf("%w: B-tree leaf type %d, header type %d", utils.ErrCorrupt, leafType, typ)
-	}
-	offset++
-
-	records := make([]IndexRecord, numRecords)
-	for i := range records {
-		records[i] = decodeRecord(buf[offset:offset+recSize], typ)
-		offset += recSize
-	}
-
-	// Checksum (Jenkins lookup3, 4 bytes)
-	storedChecksum := binary.LittleEndian.Uint32(buf[offset : offset+4])
-	expectedChecksum := core.JenkinsChecksum(buf[:offset])
-	if storedChecksum != expectedChecksum {
-		return nil, nil, fmt.Errorf("b-tree leaf checksum mismatch: got 0x%X, want 0x%X", storedChecksum, expectedChecksum)
-	}
-
-	leaf := &BTreeV2LeafNode{
-		Signature: signature,
-		Version:   version,
-		Type:      leafType,
-		Records:   records,
-	}
-
-	return leaf, records, nil
-}
-
-// readUint64 reads a uint64 value from buffer with specified size and endianness.
-// This is the counterpart to writeUint64 for decoding.
-func readUint64(buf []byte, size int, endianness binary.ByteOrder) uint64 {
-	switch size {
-	case 1:
-		return uint64(buf[0])
-	case 2:
-		return uint64(endianness.Uint16(buf[:2]))
-	case 4:
-		return uint64(endianness.Uint32(buf[:4]))
-	case 8:
-		return endianness.Uint64(buf[:8])
-	default:
-		return 0
-	}
-}
-
-// GetRecords returns the current list of records in the B-tree.
-// This is a read-only accessor for the records slice.
+// GetRecords returns a copy of the current records of the B-tree in key
+// order (the in-order flattening of the node tree). In-place changes go
+// through UpdateRecord, RemapHeapIDs and the other tree methods.
 func (bt *WritableBTreeV2) GetRecords() []IndexRecord {
-	return bt.records
+	ptrs := bt.recordPointers()
+	out := make([]IndexRecord, len(ptrs))
+	for i, rec := range ptrs {
+		out[i] = *rec
+	}
+	return out
 }
 
 // RemapHeapIDs replaces the heap ID of every record by its entry in remap,
@@ -1280,21 +1103,24 @@ func (bt *WritableBTreeV2) RemapHeapIDs(remap map[string][]byte) error {
 	if bt.Type() == BTreeV2TypeLinkNameIndex {
 		idLen = linkHeapIDLen
 	}
-	for i := range bt.records {
-		id, ok := remap[string(bt.records[i].HeapID[:idLen])]
+	i := 0
+	return bt.visitRecords(func(rec *IndexRecord) error {
+		idx := i
+		i++
+		id, ok := remap[string(rec.HeapID[:idLen])]
 		if !ok {
 			return fmt.Errorf("record %d: heap ID %x not among the moved heap objects: %w",
-				i, bt.records[i].HeapID[:idLen], utils.ErrCorrupt)
+				idx, rec.HeapID[:idLen], utils.ErrCorrupt)
 		}
-		if len(id) > len(bt.records[i].HeapID) {
+		if len(id) > len(rec.HeapID) {
 			return fmt.Errorf("record %d: new heap ID is %d bytes, record holds %d",
-				i, len(id), len(bt.records[i].HeapID))
+				idx, len(id), len(rec.HeapID))
 		}
 		var newID [8]byte
 		copy(newID[:], id)
-		bt.records[i].HeapID = newID
-	}
-	return nil
+		rec.HeapID = newID
+		return nil
+	})
 }
 
 // jenkinsHash returns the name hash of link and attribute name records:

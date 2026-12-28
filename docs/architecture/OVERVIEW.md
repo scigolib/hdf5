@@ -167,7 +167,9 @@ Close()
   one otherwise, so callers do not check for existence first. Storage switches from compact
   (object header) to dense (fractal heap and version 2 B-tree) at eight attributes.
 - Dense attribute storage can be modified in place: the version 2 B-tree and the fractal heap are
-  read, changed and written back.
+  read, changed and written back. Attribute name and creation-order indexes grow to any depth
+  (nodes are split and redistributed as H5B2 does); deletion from a multi-level index and
+  modification of an indirect-root fractal heap are refused with `ErrNotSupported`.
 - Appending rows to a chunked dataset created with first dimension 0 and maximum `Unlimited` writes
   each complete chunk once, when the rows that fill it arrive; a partial chunk persisted by `Flush` is
   replaced if a later append completes it. `Flush` (also called by `Close`) writes the incomplete last

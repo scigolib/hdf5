@@ -116,13 +116,10 @@ func (ds *DatasetWriter) DeleteAttribute(name string) error {
 //   - More efficient than RebalanceAllBTrees() for targeted optimization
 //   - After batch deletions with rebalancing disabled
 //
-// Performance (for current MVP with single-leaf B-trees):
-//   - Instant (< 1ms) - no-op for single-leaf trees
-//
-// Future (when multi-level B-trees implemented):
-//   - Small (<1000 attrs): <10ms
-//   - Medium (1000-10000 attrs): 10-100ms
-//   - Large (10000+ attrs): 100ms-1s
+// A single-leaf B-tree is already compact, so this is a no-op there. A
+// multi-level B-tree is refused with ErrNotSupported until multi-level
+// deletion/rebalancing is implemented (TASK-131): only depth-0 deletion is
+// supported today.
 //
 // Returns:
 //   - error: if dataset doesn't use dense storage or rebalancing fails

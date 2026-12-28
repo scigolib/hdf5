@@ -5,6 +5,8 @@ package structures
 
 import (
 	"fmt"
+
+	"github.com/scigolib/hdf5/internal/utils"
 )
 
 // B-tree v2 rebalancing - Production-quality implementation matching HDF5 C library.
@@ -64,39 +66,23 @@ import (
 //
 // Reference: H5B2.c - H5B2_remove(), H5B2int.c - H5B2__remove_internal/leaf().
 func (bt *WritableBTreeV2) DeleteRecordWithRebalancing(name string) error {
+	if bt.root != nil && bt.root.depth > 0 {
+		return fmt.Errorf("%w: deleting from a multi-level B-tree", utils.ErrNotSupported)
+	}
 	// Phase 1: Find and remove record (by hash, then name; H5B2_remove).
-	recordIndex, err := bt.findByName(name)
+	rec, found, err := bt.findByName(name)
 	if err != nil {
 		return err
 	}
-
-	if recordIndex == -1 {
+	if !found {
 		return fmt.Errorf("record not found for name: %s", name)
 	}
 
-	// Phase 2: Remove record from leaf
-	bt.records = append(bt.records[:recordIndex], bt.records[recordIndex+1:]...)
-	bt.leaf.Records = bt.records
-
-	// Update counts
-	bt.header.TotalRecords--
-	bt.header.NumRecordsRoot--
-
-	// Phase 3: Check if rebalancing needed
-	// For MVP (single-leaf, depth=0): No rebalancing needed
-	// When we implement multi-level trees, add:
-	//   - minRecords := bt.calculateMinRecords()
-	//   - if len(bt.records) < minRecords { rebalance() }
-
-	// Phase 4: Check if root becomes empty
-	if bt.header.NumRecordsRoot == 0 && bt.header.Depth > 0 {
-		// Root is empty internal node - decrease depth
-		// For MVP: This never happens (depth always 0)
-		// Future: Implement root depth decrease
-		return bt.handleRootDepthDecrease()
-	}
-
-	return nil
+	// Phase 2: Remove record from the single leaf and update the counts. A
+	// multi-level tree is refused above: removing its record would need the
+	// merge/redistribution logic H5B2__remove_internal and H5B2__remove_leaf
+	// implement.
+	return bt.deleteLeafRecord(rec)
 }
 
 // handleRootDepthDecrease decreases B-tree depth when root becomes empty.
@@ -377,17 +363,9 @@ func (bt *WritableBTreeV2) updateAncestors(_ *BTreeV2LeafNode) error {
 //
 // Reference: Similar to H5B2_rebalance in C library (hypothetical - not exposed in HDF5 API).
 func (bt *WritableBTreeV2) RebalanceAll() error {
-	// MVP: Single-leaf B-tree doesn't need rebalancing
-	// The leaf is already optimal (all records in one node)
-
-	// Future implementation for multi-level trees:
-	// 1. Traverse tree from root to leaves
-	// 2. For each node, check occupancy
-	// 3. Merge nodes if <50% full
-	// 4. Redistribute if unbalanced
-	// 5. Update parent pointers
-	// 6. Decrease depth if root empty
-
-	// For now, this is a no-op
+	if bt.root != nil && bt.root.depth > 0 {
+		return fmt.Errorf("%w: rebalancing a multi-level B-tree", utils.ErrNotSupported)
+	}
+	// A single-leaf B-tree is already optimal: all records are in one node.
 	return nil
 }
