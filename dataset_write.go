@@ -584,6 +584,17 @@ type FileWriter struct {
 	// Datasets rows have been appended to, flushed by Close.
 	appenders []*DatasetWriter
 
+	// partialWrite is the first *structures.PartialWriteError of a dense
+	// attribute or link change that published the fractal heap and then failed
+	// to write a later structure. Once set, checkWritable refuses every
+	// attribute and link mutation on this writer until the file is closed and
+	// reopened (see partial_write.go).
+	partialWrite error
+
+	// testPlanWriter overrides the structures.Writer passed to dense storage
+	// write plans; fault-injection tests set it and production leaves it nil.
+	testPlanWriter structures.Writer
+
 	// Rebalancing configurations (Phase 3)
 	// These are set via functional options: WithLazyRebalancing(), WithIncrementalRebalancing(), WithSmartRebalancing()
 	lazyRebalancingConfig        *structures.LazyRebalancingConfig
@@ -998,8 +1009,11 @@ func datasetByteSize(dims []uint64, elemSize uint32) (uint64, error) {
 //   - Dataset must be in root group (no nested groups yet)
 //   - Resizable datasets require chunked layout (use WithMaxDims with WithChunkDims)
 //
-//nolint:gocyclo,cyclop // Complex by nature: dataset creation handles multiple layout types and options
+//nolint:gocyclo,cyclop,gocognit,funlen // Complex by nature: dataset creation handles multiple layout types and options
 func (fw *FileWriter) CreateDataset(name string, dtype Datatype, dims []uint64, opts ...DatasetOption) (*DatasetWriter, error) {
+	if err := fw.checkWritable(); err != nil {
+		return nil, err
+	}
 	// Validate inputs
 	if err := validateDatasetName(name); err != nil {
 		return nil, err
@@ -2587,6 +2601,11 @@ func (fw *FileWriter) OpenDataset(path string) (*DatasetWriter, error) {
 //
 // Best practice: Still call defer fw.StopIncrementalRebalancing() explicitly after
 // EnableIncrementalRebalancing() for clarity, but Close() provides a safety net.
+//
+// Every step runs even when an earlier one fails, and both file handles are
+// always closed: a failed flush or superblock update is reported after the
+// resources have been released, so a writer left partial by an earlier error
+// never leaks its handles.
 func (fw *FileWriter) Close() error {
 	if fw.writer == nil {
 		return nil
@@ -2599,14 +2618,16 @@ func (fw *FileWriter) Close() error {
 	// Future: Will stop all tracked BTrees automatically.
 	_ = fw.StopIncrementalRebalancing() // Ignore error - likely "not enabled" (MVP)
 
+	var errs []error
+
 	if err := fw.flushAppenders(); err != nil {
-		return err
+		errs = append(errs, err)
 	}
 
 	// Flush global heap before closing (for variable-length data)
 	if fw.globalHeapWriter != nil {
 		if err := fw.globalHeapWriter.Flush(); err != nil {
-			return fmt.Errorf("failed to flush global heap: %w", err)
+			errs = append(errs, fmt.Errorf("failed to flush global heap: %w", err))
 		}
 	}
 
@@ -2618,18 +2639,18 @@ func (fw *FileWriter) Close() error {
 	if fw.file != nil && fw.file.sb != nil {
 		finalEOF := fw.writer.EndOfFile()
 		if err := fw.file.sb.WriteTo(fw.writer, finalEOF); err != nil {
-			return fmt.Errorf("failed to update superblock EOA: %w", err)
+			errs = append(errs, fmt.Errorf("failed to update superblock EOA: %w", err))
 		}
 	}
 
 	// Flush buffered writes
 	if err := fw.writer.Flush(); err != nil {
-		return fmt.Errorf("failed to flush: %w", err)
+		errs = append(errs, fmt.Errorf("failed to flush: %w", err))
 	}
 
 	// Close writer
 	if err := fw.writer.Close(); err != nil {
-		return fmt.Errorf("failed to close writer: %w", err)
+		errs = append(errs, fmt.Errorf("failed to close writer: %w", err))
 	}
 
 	// Close the read-side file handle (opened by OpenForWrite via Open()).
@@ -2637,12 +2658,12 @@ func (fw *FileWriter) Close() error {
 	// subsequent file operations.
 	if fw.file != nil {
 		if err := fw.file.Close(); err != nil {
-			return fmt.Errorf("failed to close read handle: %w", err)
+			errs = append(errs, fmt.Errorf("failed to close read handle: %w", err))
 		}
 	}
 
 	fw.writer = nil
-	return nil
+	return errors.Join(errs...)
 }
 
 // DisableRebalancing temporarily disables B-tree rebalancing.

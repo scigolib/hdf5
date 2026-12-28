@@ -2,10 +2,12 @@ package hdf5
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 
 	"github.com/scigolib/hdf5/internal/core"
+	"github.com/scigolib/hdf5/internal/structures"
 	"github.com/scigolib/hdf5/internal/utils"
 )
 
@@ -380,6 +382,9 @@ func (fw *FileWriter) insertGroupLink(groupAddr uint64, name string, childAddr u
 // max_compact links, and otherwise the group's links move to new dense
 // storage first.
 func (fw *FileWriter) insertLink(groupAddr uint64, name string, t newLinkTarget) error {
+	if err := fw.checkWritable(); err != nil {
+		return err
+	}
 	sb := fw.file.sb
 	g, err := fw.loadLinkGroup(groupAddr)
 	if err != nil {
@@ -431,22 +436,50 @@ func (fw *FileWriter) insertDenseLink(g *linkGroup, name string, t newLinkTarget
 	if err != nil {
 		return err
 	}
-	if err := st.insert(name, data); err != nil {
-		return fmt.Errorf("group at 0x%X: %w", g.addr, err)
-	}
-	var linfoData []byte
+	var patch *headerPatch
 	if g.linfo.HasCreationOrderTracking() {
-		if linfoData, err = g.encodeLinkInfo(sb); err != nil {
+		linfoData, err := g.encodeLinkInfo(sb)
+		if err != nil {
+			return err
+		}
+		if patch, err = fw.prepareHeaderPatch(g.addr, g.oh, g.linfoMsg, core.MsgLinkInfo, linfoData); err != nil {
 			return err
 		}
 	}
-	if err := st.flush(fw); err != nil {
+	st.heap.BeginChange()
+	st.names.BeginChange()
+	if err := st.insert(name, data); err != nil {
+		st.heap.RollbackChange()
+		st.names.RollbackChange()
 		return fmt.Errorf("group at 0x%X: %w", g.addr, err)
 	}
-	if linfoData == nil {
-		return nil
+	err = st.flush(fw)
+	var partial *structures.PartialWriteError
+	if err != nil && errors.As(err, &partial) {
+		// The heap was published and the name index write failed: the file is
+		// partial; refuse further mutations until reload.
+		fw.markPartialWrite(err)
+		return err
 	}
-	return fw.patchHeaderMessage(g.addr, g.oh, g.linfoMsg, core.MsgLinkInfo, linfoData)
+	if err != nil && !structures.IsPostCommitCleanup(err) {
+		st.heap.RollbackChange()
+		st.names.RollbackChange()
+		return fmt.Errorf("group at 0x%X: %w", g.addr, err)
+	}
+	cleanupErr := err
+	st.heap.CommitChange()
+	st.names.CommitChange()
+	if patch != nil {
+		if err := patch.apply(); err != nil {
+			partialErr := &structures.PartialWriteError{
+				Err:     fmt.Errorf("group at 0x%X: %w", g.addr, err),
+				Cleanup: cleanupErr,
+			}
+			fw.markPartialWrite(partialErr)
+			return partialErr
+		}
+	}
+	return cleanupErr
 }
 
 // compactToDense moves the links of a compact group into new dense storage
@@ -496,6 +529,9 @@ func (fw *FileWriter) compactToDense(g *linkGroup, links []compactLink, name str
 // does (H5Gobj.c:925-975) followed by H5G__obj_remove_update_linfo
 // (H5Gobj.c:817-910). A name the group does not hold is errGroupEntryNotFound.
 func (fw *FileWriter) removeGroupLink(groupAddr uint64, name string) (uint64, error) {
+	if err := fw.checkWritable(); err != nil {
+		return 0, err
+	}
 	sb := fw.file.sb
 	g, err := fw.loadLinkGroup(groupAddr)
 	if err != nil {
@@ -543,23 +579,33 @@ func (fw *FileWriter) removeDenseLink(g *linkGroup, name string) (uint64, error)
 	if err != nil {
 		return 0, fmt.Errorf("group at 0x%X: %w", g.addr, err)
 	}
+	st.heap.BeginChange()
+	st.names.BeginChange()
 	lm, err := st.remove(name)
 	if err != nil {
+		st.heap.RollbackChange()
+		st.names.RollbackChange()
 		return 0, fmt.Errorf("group at 0x%X: %w", g.addr, err)
 	}
 	target, err := linkTarget(lm, sb)
 	if err != nil {
+		st.heap.RollbackChange()
+		st.names.RollbackChange()
 		return 0, err
 	}
 
 	n := st.count()
 	if n == 0 {
+		st.heap.RollbackChange()
+		st.names.RollbackChange()
 		g.linfo.MaxCreationOrder = 0
 		return target, fw.dropDenseLinks(g, nil)
 	}
 	if n < g.minDense {
 		remaining, err := st.linkMessages()
 		if err != nil {
+			st.heap.RollbackChange()
+			st.names.RollbackChange()
 			return 0, fmt.Errorf("group at 0x%X: %w", g.addr, err)
 		}
 		fits := true
@@ -570,12 +616,30 @@ func (fw *FileWriter) removeDenseLink(g *linkGroup, name string) (uint64, error)
 			}
 		}
 		if fits {
+			st.heap.RollbackChange()
+			st.names.RollbackChange()
 			return target, fw.dropDenseLinks(g, remaining)
 		}
 	}
 	if err := st.flush(fw); err != nil {
-		return 0, fmt.Errorf("group at 0x%X: %w", g.addr, err)
+		var partial *structures.PartialWriteError
+		if errors.As(err, &partial) {
+			// The heap was published and the name index write failed: the file
+			// is partial; refuse further mutations until reload.
+			fw.markPartialWrite(err)
+			return target, err
+		}
+		if !structures.IsPostCommitCleanup(err) {
+			st.heap.RollbackChange()
+			st.names.RollbackChange()
+			return 0, fmt.Errorf("group at 0x%X: %w", g.addr, err)
+		}
+		st.heap.CommitChange()
+		st.names.CommitChange()
+		return target, err
 	}
+	st.heap.CommitChange()
+	st.names.CommitChange()
 	return target, nil
 }
 

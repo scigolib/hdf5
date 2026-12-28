@@ -67,10 +67,31 @@ type IndirectBlockHeader struct {
 //   - Simple allocation strategy (append-only)
 type WritableIndirectBlock struct {
 	Header         WritableIndirectBlockHeader
-	ChildAddresses []uint64 // Addresses of child blocks
+	ChildAddresses []uint64 // Child block file addresses, synced from children
 
 	// For RMW scenarios
 	loadedAddress uint64 // Address where this block was loaded from
+
+	// children holds one slot per doubling-table entry of the block (width
+	// times rows); nil entries are unallocated. A canonical heap's indirect
+	// blocks use children as the authoritative structure and keep
+	// ChildAddresses synced for the legacy accessors.
+	children []heapChild
+	loaded   bool
+	addr     uint64
+
+	// parent and parentEntry place a child indirect block in its parent's
+	// doubling table; the root has parent nil. The block iterator walks up
+	// through them when a child's rows are exhausted.
+	parent      *WritableIndirectBlock
+	parentEntry int
+}
+
+// heapChild points at one child of a canonical indirect block: either a
+// direct block or a child indirect block, never both.
+type heapChild struct {
+	direct   *WritableDirectBlock
+	indirect *WritableIndirectBlock
 }
 
 // WritableIndirectBlockHeader represents the header for a writable indirect block.
@@ -247,6 +268,15 @@ func (wb *WritableIndirectBlock) WriteAt(writer Writer, sb *core.Superblock, hea
 //
 // Reference: H5HFcache.c - H5HF__cache_iblock_serialize().
 func (wb *WritableIndirectBlock) writeAt(writer Writer, address uint64, sb *core.Superblock, heapOffsetSize uint8) error {
+	buf, err := wb.encode(sb, heapOffsetSize)
+	if err != nil {
+		return err
+	}
+	return writer.WriteAtAddress(buf, address)
+}
+
+// encode serializes the indirect block image (H5HF__cache_iblock_serialize).
+func (wb *WritableIndirectBlock) encode(sb *core.Superblock, heapOffsetSize uint8) ([]byte, error) {
 	// Calculate size. Every term is computed in uint64: a wrapped sum could stay
 	// positive (entriesSize wrapping into [-17,-1] cancels part of the header on
 	// a 32-bit target), pass the cap check and leave an undersized buffer that
@@ -260,27 +290,27 @@ func (wb *WritableIndirectBlock) writeAt(writer Writer, address uint64, sb *core
 
 	entriesSize, err := utils.SafeMultiply(uint64(numEntries), uint64(sb.OffsetSize))
 	if err != nil {
-		return fmt.Errorf("fractal heap indirect block: %w", err)
+		return nil, fmt.Errorf("fractal heap indirect block: %w", err)
 	}
 
 	total, err := utils.SafeAdd(headerSize, entriesSize)
 	if err != nil {
-		return fmt.Errorf("fractal heap indirect block: %w", err)
+		return nil, fmt.Errorf("fractal heap indirect block: %w", err)
 	}
 
 	total, err = utils.SafeAdd(total, checksumSize)
 	if err != nil {
-		return fmt.Errorf("fractal heap indirect block: %w", err)
+		return nil, fmt.Errorf("fractal heap indirect block: %w", err)
 	}
 
 	if err := utils.ValidateBufferSize(total, utils.MaxChunkSize,
 		"fractal heap indirect block"); err != nil {
-		return err
+		return nil, err
 	}
 
 	totalSize, err := utils.SafeInt(total, "fractal heap indirect block")
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	buf := make([]byte, totalSize)
@@ -298,8 +328,8 @@ func (wb *WritableIndirectBlock) writeAt(writer Writer, address uint64, sb *core
 	writeUintVar(buf[offset:], wb.Header.HeapHeaderAddr, int(sb.OffsetSize), sb.Endianness)
 	offset += int(sb.OffsetSize)
 
-	// Block Offset (heap_off_size bytes)
-	writeUintVar(buf[offset:], wb.Header.BlockOffset, int(heapOffsetSize), sb.Endianness)
+	// Block Offset (heap_off_size bytes, UINT64ENCODE_VAR: little-endian)
+	writeUintVar(buf[offset:], wb.Header.BlockOffset, int(heapOffsetSize), binary.LittleEndian)
 	offset += int(heapOffsetSize)
 
 	// Child Block Addresses (K×M entries, sizeof_addr each)
@@ -314,8 +344,7 @@ func (wb *WritableIndirectBlock) writeAt(writer Writer, address uint64, sb *core
 		binary.LittleEndian.PutUint32(buf[offset:], checksum)
 	}
 
-	// Write to file
-	return writer.WriteAtAddress(buf, address)
+	return buf, nil
 }
 
 // ParseIndirectBlock reads and parses an indirect block from file.

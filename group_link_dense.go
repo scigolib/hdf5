@@ -20,15 +20,12 @@ const linkHeapIDLen = 7
 // denseLinkStorage is the dense link storage of one group for a
 // read-modify-write: the fractal heap of encoded link messages and the
 // name index, the same writable structures dense attribute storage uses
-// (denseAttributeStorage). This library writes no creation order index for
-// links (v2 B-tree type 6): a group that indexes link creation order is
-// refused before this is built.
-//
-// The v2 B-tree engine supports multi-level trees, but production dense link
-// storage keeps its single-leaf contract for now: a link name index that would
-// need a node split (or a loaded multi-level index) and a heap that would need
-// a second block are refused with ErrNotSupported before anything is written
-// (TASK-133 enables multi-level link indexes explicitly).
+// (denseAttributeStorage). The heap engine handles an indirect root and
+// several direct blocks (TASK-132), so a single-leaf link name index whose
+// heap grew past one block is maintained; a multi-level link name index is
+// refused with ErrNotSupported before anything is written (TASK-133).
+// This library writes no creation order index for links (v2 B-tree type 6):
+// a group that indexes link creation order is refused before this is built.
 type denseLinkStorage struct {
 	sb    *core.Superblock
 	heap  *structures.WritableFractalHeap
@@ -39,8 +36,8 @@ type denseLinkStorage struct {
 // does (H5Gdense.c:243-300), with this library's deviations: one 64 KiB
 // root direct block (structures.NewLinkFractalHeap) instead of a 512-byte
 // starting block, and name index nodes of denseIndexNodeSize instead of 512
-// bytes, which give the single leaf room (371 links) before a split would be
-// needed. Both are valid parameters the C library reads as written.
+// bytes, which give the single leaf room for 371 links before it splits.
+// Both are valid parameters the C library reads as written.
 func newDenseLinkStorage(sb *core.Superblock) (*denseLinkStorage, error) {
 	heap := structures.NewLinkFractalHeap()
 	if err := heap.SetAddressSize(sb.OffsetSize); err != nil {
@@ -148,6 +145,9 @@ func (st *denseLinkStorage) link(rec structures.IndexRecord) (*core.LinkMessage,
 // into the heap, a record with its heap ID into the name index
 // (H5G__dense_insert, H5Gdense.c:344-431).
 func (st *denseLinkStorage) insert(name string, data []byte) error {
+	// Production dense link storage keeps its single-leaf contract until
+	// TASK-133: a split (or a loaded depth>0 index) is refused before the
+	// heap or the index changes.
 	if st.names.NeedsSplitForInsert() {
 		return fmt.Errorf("%w: the link name index needs a node split for link %q: %w",
 			ErrNotSupported, name, structures.ErrBTreeNodeFull)
@@ -158,9 +158,6 @@ func (st *denseLinkStorage) insert(name string, data []byte) error {
 	}
 	if err != nil {
 		return fmt.Errorf("insert link %q into dense link heap: %w", name, err)
-	}
-	if st.heap.RootIndirectBlock != nil {
-		return fmt.Errorf("%w: the dense link heap needs a second block for link %q", ErrNotSupported, name)
 	}
 	if len(id) != linkHeapIDLen {
 		return fmt.Errorf("dense link heap returned a %d-byte heap ID, want %d", len(id), linkHeapIDLen)
@@ -221,14 +218,35 @@ func (st *denseLinkStorage) linkMessages() ([][]byte, error) {
 }
 
 // flush writes the heap and the name index back where they were loaded.
+// Both plans are validated, allocated and encoded before the first byte is
+// written; a preparation failure writes nothing and releases all allocations.
+// A post-commit cleanup failure of the heap does not stop the name index
+// write; it is returned after it. A name index write failure after the heap
+// was published is returned as a *structures.PartialWriteError.
 func (st *denseLinkStorage) flush(fw *FileWriter) error {
-	if err := st.heap.WriteAt(fw.writer, st.sb); err != nil {
+	allocator := fw.writer.Allocator()
+	hp, err := st.heap.PrepareWrite(allocator, st.sb)
+	if err != nil {
 		return fmt.Errorf("write dense link heap: %w", err)
 	}
-	if err := st.names.WriteAt(fw.writer, fw.writer.Allocator(), st.sb); err != nil {
+	np, err := st.names.PrepareWrite(allocator, st.sb)
+	if err != nil {
+		hp.Rollback()
 		return fmt.Errorf("write link name index: %w", err)
 	}
-	return nil
+	pw := fw.densePlanWriter()
+	cleanupErr := hp.Write(pw)
+	if cleanupErr != nil && !structures.IsPostCommitCleanup(cleanupErr) {
+		np.Rollback()
+		return fmt.Errorf("write dense link heap: %w", cleanupErr)
+	}
+	if err := np.Write(pw); err != nil {
+		return &structures.PartialWriteError{
+			Err:     fmt.Errorf("write link name index: %w", err),
+			Cleanup: cleanupErr,
+		}
+	}
+	return cleanupErr
 }
 
 // create writes new storage at newly allocated space and returns the

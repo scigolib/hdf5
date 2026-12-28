@@ -298,8 +298,9 @@ func TestCreate_DuplicateNameInDenseRoot(t *testing.T) {
 // object was allocated, the creator frees what it allocated and registers
 // nothing, as the C library deletes an object whose link could not be
 // inserted (H5L__link_cb, H5Lint.c:660-669: H5O_dec_rc_by_loc drops the new
-// object's only reference). The dense root of h5stat_newgrat.h5 (35001
-// links, a fractal heap of many blocks) cannot take another link here: the
+// object's only reference). The dense root of h5stat_newgrat.h5 keeps its
+// links in a fractal heap whose maximum managed object is 65536 bytes; a
+// link message that long cannot be inserted as a managed object, so the
 // insert is refused with ErrNotSupported after the new object was written.
 func TestCreate_LinkFailureFreesAllocations(t *testing.T) {
 	if testing.Short() {
@@ -310,6 +311,7 @@ func TestCreate_LinkFailureFreesAllocations(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, fw.Close()) }()
 
+	name := "/" + strings.Repeat("n", 65600)
 	for _, c := range duplicateCreators(t) {
 		// A soft link allocates nothing; CreateDenseGroup without links is
 		// refused before it allocates.
@@ -317,7 +319,7 @@ func TestCreate_LinkFailureFreesAllocations(t *testing.T) {
 			continue
 		}
 		before := captureWriterState(t, fw)
-		err := c.create(fw, "/new_object")
+		err := c.create(fw, name)
 		require.ErrorIs(t, err, ErrNotSupported, c.name)
 		require.Empty(t, stateDiff(before, captureWriterState(t, fw)), "%s: %v", c.name, err)
 	}

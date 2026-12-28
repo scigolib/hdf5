@@ -194,6 +194,9 @@ func (fw *FileWriter) createGroupStructures() (uint64, uint64, uint64, error) {
 //   - No link creation time tracking
 //   - Parent group must exist (create parents first)
 func (fw *FileWriter) CreateGroup(path string) (*GroupWriter, error) {
+	if err := fw.checkWritable(); err != nil {
+		return nil, err
+	}
 	// Validate path
 	if err := validateGroupPath(path); err != nil {
 		return nil, err
@@ -327,6 +330,9 @@ func (fw *FileWriter) linkToParent(parentPath, childName string, childAddr uint6
 // type 2 with an undefined object address (H5G_CACHED_SLINK) — soft links
 // are not objects and have no object header.
 func (fw *FileWriter) linkEntryToParent(parentPath, childName string, childAddr uint64, softTarget string) error {
+	if err := fw.checkWritable(); err != nil {
+		return err
+	}
 	// A group of the 1.8 format keeps its links as link messages in its
 	// header or in dense link storage (H5G_obj_insert, H5Gobj.c:441-560).
 	if addr, ok := fw.linkMessageGroup(parentPath); ok {
@@ -476,6 +482,9 @@ func (fw *FileWriter) readLocalHeap(addr uint64) (*structures.LocalHeap, error) 
 //
 // Reference: H5Gcreate.c - H5Gcreate2().
 func (fw *FileWriter) CreateDenseGroup(name string, links map[string]string) error {
+	if err := fw.checkWritable(); err != nil {
+		return err
+	}
 	// Validate name
 	if !strings.HasPrefix(name, "/") {
 		return fmt.Errorf("group name must start with /: %s", name)
@@ -642,6 +651,9 @@ func (fw *FileWriter) resolveObjectAddress(path string) (uint64, error) {
 //
 // Reference: H5Gobj.c - H5G_obj_remove(), H5Gnode.c - H5G__node_remove().
 func (fw *FileWriter) unlinkFromParent(parentPath, childName string) (uint64, error) {
+	if err := fw.checkWritable(); err != nil {
+		return 0, err
+	}
 	// A group of the 1.8 format (H5G_obj_remove, H5Gobj.c:925-975).
 	if addr, ok := fw.linkMessageGroup(parentPath); ok {
 		removed, err := fw.removeGroupLink(addr, childName)
@@ -728,6 +740,9 @@ const denseGroupThreshold = 8
 //
 // Reference: H5Gint.c - H5G_convert_to_dense().
 func (fw *FileWriter) CreateGroupWithLinks(name string, links map[string]string) error {
+	if err := fw.checkWritable(); err != nil {
+		return err
+	}
 	if len(links) > denseGroupThreshold {
 		// Use dense format for large groups
 		return fw.CreateDenseGroup(name, links)

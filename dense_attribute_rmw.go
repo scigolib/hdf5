@@ -84,6 +84,63 @@ type denseAttributeStorage struct {
 	// infoDirty means the attribute info message must be written back: its
 	// maximum creation index grew, or it still has the legacy message ID.
 	infoDirty bool
+
+	// change is the snapshot of the open in-memory change (beginChange), nil
+	// outside one.
+	change *denseStorageChange
+}
+
+// denseStorageChange is the snapshot one dense attribute change rolls back
+// to: the heap and both B-trees hold their own copy-on-write snapshots, and
+// the attribute info message is copied here.
+type denseStorageChange struct {
+	info      core.AttributeInfoMessage
+	infoDirty bool
+}
+
+// beginChange stages an in-memory change across the heap, the name index,
+// the creation-order index and the attribute info message; rollbackChange
+// restores all of them and commitChange keeps them.
+func (st *denseAttributeStorage) beginChange() {
+	st.heap.BeginChange()
+	st.names.BeginChange()
+	if st.corder != nil {
+		st.corder.BeginChange()
+	}
+	ch := &denseStorageChange{infoDirty: st.infoDirty}
+	if st.info != nil {
+		ch.info = *st.info
+	}
+	st.change = ch
+}
+
+// commitChange makes the staged change permanent.
+func (st *denseAttributeStorage) commitChange() {
+	st.heap.CommitChange()
+	st.names.CommitChange()
+	if st.corder != nil {
+		st.corder.CommitChange()
+	}
+	st.change = nil
+}
+
+// rollbackChange restores the heap, the indexes and the attribute info
+// message to the state before beginChange.
+func (st *denseAttributeStorage) rollbackChange() {
+	ch := st.change
+	if ch == nil {
+		return
+	}
+	st.heap.RollbackChange()
+	st.names.RollbackChange()
+	if st.corder != nil {
+		st.corder.RollbackChange()
+	}
+	if st.info != nil {
+		*st.info = ch.info
+	}
+	st.infoDirty = ch.infoDirty
+	st.change = nil
 }
 
 // loadDenseAttributeStorage loads the dense attribute storage of the object
@@ -323,95 +380,239 @@ func (st *denseAttributeStorage) remove(name string, rebalance bool) error {
 }
 
 // flush writes the heap and the indexes back in place, and the attribute info
-// message when it changed. Every check runs before the first write, so a
-// corrupt attribute info message fails the operation without touching the file.
+// message when it changed. Every plan is validated, allocated and encoded
+// before the first byte is written: a failure while preparing writes nothing,
+// releases the blocks the plans allocated and restores the heap and the
+// indexes.
+//
+// A physical write failure returns the error after the images written so far.
+// Each plan writes its header last and the heap's free-space manager is
+// always freshly allocated, so the previous heap header, root and free-space
+// manager stay intact and loadable until the heap header is published. Direct
+// blocks are rewritten in place, so a failed overwrite or delete can leave the
+// old file with changed object bytes; without a journal the change is not
+// atomic across the heap, both indexes and the object header. An error after
+// the heap header was published is a *structures.PartialWriteError (carrying
+// any earlier cleanup failure), and the FileWriter then refuses every further
+// attribute or link mutation until the file is closed and reopened; only a
+// cleanup failure of superseded heap blocks with every write done is a
+// *structures.PostCommitCleanupError.
 func (st *denseAttributeStorage) flush(fw *FileWriter, sb *core.Superblock) error {
-	var info []byte
+	var patch *headerPatch
 	if st.infoDirty {
-		// The message keeps its size: only the maximum creation index and the
-		// message ID change, so it is patched where it is.
-		info = append([]byte(nil), st.msg.Data...)
-		if st.info.Flags&ainfoTrackCorder != 0 {
-			if len(info) < ainfoMaxCrtIdxOffset+2 {
-				return fmt.Errorf("attribute info message of %d bytes: %w", len(info), utils.ErrCorrupt)
-			}
-			binary.LittleEndian.PutUint16(info[ainfoMaxCrtIdxOffset:], uint16(st.info.MaxCreationIndex)) //nolint:gosec // at most 65535
+		var err error
+		if patch, err = st.prepareInfoPatch(fw); err != nil {
+			return err
 		}
 	}
-
-	if err := st.heap.WriteAt(fw.writer, sb); err != nil {
-		return fmt.Errorf("failed to write updated heap: %w", err)
+	plans, err := st.preparePlans(fw.writer.Allocator(), sb)
+	if err != nil {
+		return err
 	}
-	allocator := fw.writer.Allocator()
-	if err := st.names.WriteAt(fw.writer, allocator, sb); err != nil {
-		return fmt.Errorf("failed to write attribute name index: %w", err)
-	}
-	if st.corder != nil {
-		if err := st.corder.WriteAt(fw.writer, allocator, sb); err != nil {
-			return fmt.Errorf("failed to write attribute creation order index: %w", err)
-		}
-	}
-	if info == nil {
-		return nil
-	}
-	if err := fw.patchHeaderMessage(st.objAddr, st.oh, st.msg, core.MsgAttributeInfo, info); err != nil {
-		return fmt.Errorf("write attribute info message: %w", err)
-	}
-	return nil
+	return plans.write(fw, patch)
 }
 
-// patchHeaderMessage overwrites the type and data of msg, a message of the
-// object header at objAddr as core.ReadObjectHeader returned it in oh, where
-// it is in the file, and recomputes the checksum of the version 2 chunk that
-// holds it (H5Ocache.c:1150-1175). The data keeps its size.
+// prepareInfoPatch prepares the in-place update of the attribute info
+// message (its maximum creation index and message ID). The message keeps
+// its size.
+func (st *denseAttributeStorage) prepareInfoPatch(fw *FileWriter) (*headerPatch, error) {
+	info := append([]byte(nil), st.msg.Data...)
+	if st.info.Flags&ainfoTrackCorder != 0 {
+		if len(info) < ainfoMaxCrtIdxOffset+2 {
+			return nil, fmt.Errorf("attribute info message of %d bytes: %w", len(info), utils.ErrCorrupt)
+		}
+		binary.LittleEndian.PutUint16(info[ainfoMaxCrtIdxOffset:], uint16(st.info.MaxCreationIndex)) //nolint:gosec // at most 65535
+	}
+	patch, err := fw.prepareHeaderPatch(st.objAddr, st.oh, st.msg, core.MsgAttributeInfo, info)
+	if err != nil {
+		return nil, fmt.Errorf("write attribute info message: %w", err)
+	}
+	return patch, nil
+}
+
+// denseWritePlans are the prepared rewrites of one dense attribute change.
+type denseWritePlans struct {
+	heap   *structures.HeapWritePlan
+	names  *structures.BTreeWritePlan
+	corder *structures.BTreeWritePlan
+}
+
+// preparePlans allocates and encodes the heap, name index and creation-order
+// index rewrites together; a failure releases the earlier plans and writes
+// nothing.
+func (st *denseAttributeStorage) preparePlans(allocator structures.Allocator,
+	sb *core.Superblock) (*denseWritePlans, error) {
+	hp, err := st.heap.PrepareWrite(allocator, sb)
+	if err != nil {
+		return nil, fmt.Errorf("failed to write updated heap: %w", err)
+	}
+	np, err := st.names.PrepareWrite(allocator, sb)
+	if err != nil {
+		hp.Rollback()
+		return nil, fmt.Errorf("failed to write attribute name index: %w", err)
+	}
+	p := &denseWritePlans{heap: hp, names: np}
+	if st.corder != nil {
+		if p.corder, err = st.corder.PrepareWrite(allocator, sb); err != nil {
+			np.Rollback()
+			hp.Rollback()
+			return nil, fmt.Errorf("failed to write attribute creation order index: %w", err)
+		}
+	}
+	return p, nil
+}
+
+// writePlan is one prepared write of a dense storage rewrite, implemented by
+// *structures.HeapWritePlan and *structures.BTreeWritePlan.
+type writePlan interface {
+	Write(w structures.Writer) error
+	Rollback()
+}
+
+// write emits the plans in dependency order — heap, name index,
+// creation-order index — and then the prepared attribute info message patch.
+func (p *denseWritePlans) write(fw *FileWriter, patch *headerPatch) error {
+	var apply func() error
+	if patch != nil {
+		apply = patch.apply
+	}
+	var corder writePlan
+	if p.corder != nil {
+		corder = p.corder
+	}
+	return writeDensePlans(fw.densePlanWriter(), p.heap, p.names, corder, apply)
+}
+
+// writeDensePlans writes the heap plan, then the name index and optional
+// creation-order index, and finally applies applyPatch (nil when the
+// attribute info message did not change).
+//
+// Outcomes:
+//   - a heap write failure: the plans that were not written are rolled back
+//     and a plain error is returned; the old heap header, root and
+//     free-space manager stay on disk;
+//   - the heap published with only a cleanup failure (its superseded blocks
+//     could not be released) and everything else written: the
+//     *structures.PostCommitCleanupError is returned;
+//   - any failure after the heap was published (name index, creation-order
+//     index or the attribute info patch), whether or not a cleanup failure
+//     preceded it: a *structures.PartialWriteError is returned; the file
+//     holds the new heap next to an older index or message.
+func writeDensePlans(w structures.Writer, heap, names, corder writePlan, applyPatch func() error) error {
+	heapErr := heap.Write(w)
+	if heapErr != nil && !structures.IsPostCommitCleanup(heapErr) {
+		names.Rollback()
+		if corder != nil {
+			corder.Rollback()
+		}
+		return fmt.Errorf("failed to write updated heap: %w", heapErr)
+	}
+	cleanup := heapErr
+	if err := names.Write(w); err != nil {
+		if corder != nil {
+			corder.Rollback()
+		}
+		return &structures.PartialWriteError{
+			Err:     fmt.Errorf("failed to write attribute name index: %w", err),
+			Cleanup: cleanup,
+		}
+	}
+	if corder != nil {
+		if err := corder.Write(w); err != nil {
+			return &structures.PartialWriteError{
+				Err:     fmt.Errorf("failed to write attribute creation order index: %w", err),
+				Cleanup: cleanup,
+			}
+		}
+	}
+	if applyPatch != nil {
+		if err := applyPatch(); err != nil {
+			return &structures.PartialWriteError{
+				Err:     fmt.Errorf("write attribute info message: %w", err),
+				Cleanup: cleanup,
+			}
+		}
+	}
+	return cleanup
+}
+
+// headerPatch is a checked, encoded in-place patch of one object header
+// message: PrepareHeaderPatch reads and validates everything, apply writes.
+type headerPatch struct {
+	fw         *FileWriter
+	data       []byte
+	v1         bool
+	msgOffset  uint64
+	typeHead   [2]byte
+	chunkStart uint64
+	chunk      []byte
+	at         uint64
+	headerSize uint64
+	size       uint64
+	typ        core.MessageType
+	msg        *core.HeaderMessage
+}
+
+// prepareHeaderPatch checks and encodes the overwrite of the type and data
+// of msg, a message of the object header at objAddr as
+// core.ReadObjectHeader returned it in oh, where it is in the file. The data
+// keeps its size. A version 2 header chunk's checksum is recomputed
+// (H5Ocache.c:1150-1175). Nothing is written until apply.
 //
 // This changes a message without rewriting the header, which also works for
 // version 1 headers and for headers that track attribute creation order,
 // whose message headers carry a creation index (H5Opkg.h:85-107).
-func (fw *FileWriter) patchHeaderMessage(objAddr uint64, oh *core.ObjectHeader, msg *core.HeaderMessage,
-	typ core.MessageType, data []byte) error {
+func (fw *FileWriter) prepareHeaderPatch(objAddr uint64, oh *core.ObjectHeader, msg *core.HeaderMessage,
+	typ core.MessageType, data []byte) (*headerPatch, error) {
 	if len(data) != len(msg.Data) {
-		return fmt.Errorf("patch of a %d-byte message with %d bytes", len(msg.Data), len(data))
+		return nil, fmt.Errorf("patch of a %d-byte message with %d bytes", len(msg.Data), len(data))
 	}
-
+	p := &headerPatch{fw: fw, data: data, typ: typ, msg: msg}
 	if oh.Version == 1 {
 		// Type(2), size(2), flags(1), reserved(3) (H5Ocache.c:1270-1290).
-		var head [2]byte
-		binary.LittleEndian.PutUint16(head[:], uint16(typ))
-		if err := fw.writer.WriteAtAddress(head[:], msg.Offset); err != nil {
-			return fmt.Errorf("write message type: %w", err)
-		}
-		if err := fw.writer.WriteAtAddress(data, msg.Offset+8); err != nil {
-			return fmt.Errorf("write message data: %w", err)
-		}
-		msg.Type, msg.Data = typ, data
-		return nil
+		p.v1 = true
+		binary.LittleEndian.PutUint16(p.typeHead[:], uint16(typ))
+		p.msgOffset = msg.Offset
+		return p, nil
 	}
-
 	if typ > 0xFF {
-		return fmt.Errorf("message type %d in a version 2 header: %w", typ, utils.ErrNotSupported)
+		return nil, fmt.Errorf("message type %d in a version 2 header: %w", typ, utils.ErrNotSupported)
 	}
-	headerSize := core.V2MessageHeaderSize(oh.Flags)
+	p.headerSize = core.V2MessageHeaderSize(oh.Flags)
 	start, size, err := fw.headerChunkOf(objAddr, oh, msg.Offset)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if msg.Offset+headerSize+uint64(len(data)) > start+size-ohdrChecksumSize {
-		return fmt.Errorf("message at %d runs past its chunk: %w", msg.Offset, utils.ErrCorrupt)
+	if msg.Offset+p.headerSize+uint64(len(data)) > start+size-ohdrChecksumSize {
+		return nil, fmt.Errorf("message at %d runs past its chunk: %w", msg.Offset, utils.ErrCorrupt)
 	}
-
 	chunk, err := core.ReadBlock(fw.writer.Reader(), fw.file.sb, start, size, size, "object header chunk")
 	if err != nil {
-		return fmt.Errorf("read object header chunk at %d: %w", start, err)
+		return nil, fmt.Errorf("read object header chunk at %d: %w", start, err)
 	}
-	at := msg.Offset - start
-	chunk[at] = byte(typ)
-	copy(chunk[at+headerSize:], data)
+	p.chunkStart, p.chunk, p.size, p.at = start, chunk, size, msg.Offset-start
+	chunk[p.at] = byte(typ)
+	copy(chunk[p.at+p.headerSize:], data)
 	binary.LittleEndian.PutUint32(chunk[size-ohdrChecksumSize:], core.JenkinsChecksum(chunk[:size-ohdrChecksumSize]))
-	if err := fw.writer.WriteAtAddress(chunk, start); err != nil {
-		return fmt.Errorf("write object header chunk at %d: %w", start, err)
+	return p, nil
+}
+
+// apply writes a prepared header patch.
+func (p *headerPatch) apply() error {
+	if p.v1 {
+		if err := p.fw.writer.WriteAtAddress(p.typeHead[:], p.msgOffset); err != nil {
+			return fmt.Errorf("write message type: %w", err)
+		}
+		if err := p.fw.writer.WriteAtAddress(p.data, p.msgOffset+8); err != nil {
+			return fmt.Errorf("write message data: %w", err)
+		}
+		p.msg.Type, p.msg.Data = p.typ, p.data
+		return nil
 	}
-	msg.Type, msg.Data = typ, data
+	if err := p.fw.writer.WriteAtAddress(p.chunk, p.chunkStart); err != nil {
+		return fmt.Errorf("write object header chunk at %d: %w", p.chunkStart, err)
+	}
+	p.msg.Type, p.msg.Data = p.typ, p.data
 	return nil
 }
 

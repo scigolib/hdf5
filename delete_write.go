@@ -68,6 +68,9 @@ const undefinedAddress = uint64(0xFFFFFFFFFFFFFFFF)
 // Reference: H5Ldelete.c, H5G_obj_remove(), H5O_link(adjust=-1), H5O_delete(),
 // H5G__node_remove (H5Gnode.c:774-784), H5G__dense_delete (H5Gdense.c:1581).
 func (fw *FileWriter) Delete(path string) error {
+	if err := fw.checkWritable(); err != nil {
+		return err
+	}
 	// Validate path.
 	if path == "" {
 		return fmt.Errorf("delete: path cannot be empty")
