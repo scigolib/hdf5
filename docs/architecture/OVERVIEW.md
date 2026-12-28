@@ -168,8 +168,13 @@ Close()
   (object header) to dense (fractal heap and version 2 B-tree) at eight attributes.
 - Dense attribute storage can be modified in place: the version 2 B-tree and the fractal heap are
   read, changed and written back. Attribute name and creation-order indexes grow to any depth
-  (nodes are split and redistributed as H5B2 does); deletion from a multi-level index and
-  modification of an indirect-root fractal heap are refused with `ErrNotSupported`.
+  (nodes are split and redistributed as H5B2 does), and the fractal heap keeps its heap IDs and
+  handles indirect roots, child indirect blocks and the free-space manager (single and first-row
+  sections) of files written by the C library. Deletion from a multi-level index and modification
+  of dense storage holding huge or tiny heap objects are refused with `ErrNotSupported`; a dense
+  change is one copy-on-write transaction over prepared write plans, with freshly allocated
+  free-space metadata and the heap header written last, so a failed physical write before the heap
+  header leaves the previous heap structure loadable (direct blocks are rewritten in place).
 - Appending rows to a chunked dataset created with first dimension 0 and maximum `Unlimited` writes
   each complete chunk once, when the rows that fill it arrive; a partial chunk persisted by `Flush` is
   replaced if a later append completes it. `Flush` (also called by `Close`) writes the incomplete last

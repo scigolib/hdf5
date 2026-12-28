@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- Modifying dense attribute and link storage whose fractal heap has an indirect root, as the C
+  library writes once dense storage outgrows one direct block (TASK-132). `OpenForWrite` loads the
+  doubling-table tree (direct and child indirect blocks), validates the heap header statistics,
+  the free-space manager (single and first-row sections, including descriptors that span indirect
+  rows and child indirect blocks) and the block tree, and rewrites the heap in place, keeping
+  every existing heap ID:
+  - allocation is best-fit over single sections and first-row sections (rows of unallocated direct
+    block slots), as the C library's `H5FS_sect_find_node` chooses; freed objects merge with
+    adjacent free extents; skipped rows and slots are recorded as first-row sections;
+  - growth creates new direct blocks, nested child indirect blocks and larger root indirect blocks
+    with the C library's row-skip rules and tracks the block iterator;
+  - every rewrite (direct blocks, free-space manager, replaced root and free-space images) is
+    validated, allocated and encoded before the first byte is written; the heap header is written
+    last and superseded blocks are released afterwards;
+  - a dense attribute change (insert, overwrite, different-size replacement, delete) is staged as
+    one copy-on-write change across the fractal heap, the attribute name index, the creation-order
+    index and the attribute info message, and committed only after the flush succeeds; dense link
+    insertion and deletion are staged across the heap and the link name index the same way. A
+    failed preparation writes nothing, releases the allocations and restores every in-memory
+    structure;
+  - deleting from a multi-level dense index and modifying a multi-level link name index remain
+    refused with `ErrNotSupported` before anything is written; single-leaf deletion works on
+    indirect-root heaps. Dense storage holding huge or tiny heap objects can be read; modifying it,
+    and adding an attribute or link whose message exceeds the heap's maximum managed object size,
+    fail with `ErrNotSupported` without changing the file.
+
+  Free-space manager blocks are freshly allocated on every rewrite and the heap header is written
+  last, so a failed physical write before it leaves the previous heap header, root and free-space
+  manager intact and loadable. Direct blocks are still rewritten in place: a failed overwrite or
+  delete can leave the old file with changed object bytes. Without a journal a dense change is not
+  atomic across the heap, both indexes and the object header; a failed post-commit release of
+  superseded heap blocks alone is returned as a distinct error while the new heap stays published
+  and committed, and a write failure after the heap header — with or without such a release
+  failure — is returned as a distinct partial-write error because the file then holds the new heap
+  with an older index or message. After that error the writer refuses every further attribute or
+  link mutation until the file is closed and reopened; `FileWriter.Close` closes both file handles
+  even when a flush or superblock update fails.
+
 ## [v0.16.2] - 2026-12-28
 
 ### Fixed

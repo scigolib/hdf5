@@ -465,9 +465,13 @@ Attributes map to Go scalars, slices and strings, as `ReadAttribute` and `WriteA
   (`WithBTreeRebalancing`, `WithLazyRebalancing`, `WithIncrementalRebalancing`) only matter for
   files with many deleted attributes; leave them out otherwise.
 - Deleting an attribute or link from a dense index with more than one B-tree level is refused with
-  an error that wraps `ErrNotSupported`. Modifying dense storage whose fractal heap has an
-  indirect root (as the C library writes once dense storage grows) is refused the same way,
-  without changing the file.
+  an error that wraps `ErrNotSupported`. Dense storage whose fractal heap has an indirect root (as
+  the C library writes once dense storage grows) can be read and modified in place: attributes can
+  be added and replaced, links can be added, and deletion works while the index is a single leaf.
+  Dense storage holding huge or tiny heap objects can be read; modifying it is refused with
+  `ErrNotSupported` without changing the file. A dense change that fails after its fractal heap
+  was published returns an error describing the partial write, and the writer then refuses every
+  further attribute and link mutation until the file is closed and reopened.
 - `FileWriter.Delete` of a group deletes the group and everything only it links to.
 - A written file is complete only after `FileWriter.Close()` returns; check its error.
 - External raw data files (datasets with external storage) are refused unless you call

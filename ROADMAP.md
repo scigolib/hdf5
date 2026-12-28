@@ -39,9 +39,10 @@ Verified against the code on 2026-12-28.
 - The datatypes above on write, including variable-length strings and ragged arrays
 - Groups: symbol-table groups and dense groups (`CreateDenseGroup`); hard, soft and external links;
   user-defined links are kept unchanged
-- Attributes in compact and dense storage — write, modify, delete (dense attribute name and
-  creation-order indexes grow to any depth; deleting from a multi-level index is not supported
-  yet); objects deleted as `H5Ldelete` deletes them, a group with everything only it links to
+- Attributes in compact and dense storage — write, modify, delete, also in C-written dense
+  storage whose fractal heap has an indirect root (dense attribute name and creation-order indexes
+  grow to any depth; deleting from a multi-level index is not supported yet); objects deleted as
+  `H5Ldelete` deletes them, a group with everything only it links to
 - Filters: GZIP, Shuffle, Fletcher32, LZF; BZIP2 is decompression-only
 - Smart B-tree rebalancing — none, lazy or incremental — chosen through the writer options
 
@@ -53,9 +54,9 @@ Each is an explicit error, never silent corruption:
 - Virtual datasets; SWMR; parallel I/O; the family and multi file drivers
 - Compact-layout datasets are not written
 - `Open` refuses a file whose groups form a hard-link cycle
-- Deleting from a multi-level dense index and modifying dense storage whose fractal heap has an
-  indirect root (as the C library writes once dense storage grows) fail with `ErrNotSupported`
-  without changing the file
+- Deleting from a multi-level dense index fails with `ErrNotSupported` without changing the file;
+  modifying dense storage whose fractal heap holds huge or tiny objects fails the same way
+  (reading works)
 - A new file's root group gets a one-leaf B-tree where the C library writes an empty one — the
   files are valid, just not byte-identical there
 
